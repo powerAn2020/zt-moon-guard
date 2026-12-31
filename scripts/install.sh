@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "错误：请使用 root 权限运行此安装脚本（例如：sudo bash scripts/install.sh）" >&2
+  exit 1
+fi
+
+for cmd in nft zerotier-cli python3 systemctl; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "错误：缺少必要依赖命令 '${cmd}'，请先安装后再执行。" >&2
+    exit 1
+  fi
+done
+
+if ! python3 -c "import websockets" >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "正在安装 python3-websockets..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-websockets
+  else
+    echo "错误：当前 Python 环境缺少 'websockets' 模块，请先通过系统包管理器或 pip 安装 websockets。" >&2
+    exit 1
+  fi
+fi
+
+install -m 0755 "${REPO_ROOT}/bin/zt-moon-guard" /usr/local/bin/zt-moon-guard
+install -m 0755 "${REPO_ROOT}/bin/zt-moon-aibot" /usr/local/bin/zt-moon-aibot
+
+install -m 0644 "${REPO_ROOT}/systemd/zt-moon-guard.service" /etc/systemd/system/zt-moon-guard.service
+install -m 0644 "${REPO_ROOT}/systemd/zt-moon-guard.timer" /etc/systemd/system/zt-moon-guard.timer
+install -m 0644 "${REPO_ROOT}/systemd/zt-moon-aibot.service" /etc/systemd/system/zt-moon-aibot.service
+
+install -d -m 0700 /etc/zt-moon-monitor /var/lib/zt-moon-monitor
+
+if [[ ! -f /etc/zt-moon-monitor/config.json ]]; then
+  install -m 0600 "${REPO_ROOT}/config/config.example.json" /etc/zt-moon-monitor/config.json
+  echo "已初始化配置文件：/etc/zt-moon-monitor/config.json（权限 600）"
+else
+  echo "检测到已有配置文件：/etc/zt-moon-monitor/config.json（已保留，未覆盖）"
+fi
+
+systemctl daemon-reload
+systemctl enable --now zt-moon-guard.timer zt-moon-aibot.service
+
+cat << 'EOF'
+
+✅ 安装完成！后续步骤：
+1. 编辑配置文件：nano /etc/zt-moon-monitor/config.json
+   - 将 moon_port 设为你的 ZeroTier Moon 监听 UDP 端口（默认 9993）
+   - 在 allowed_nodes 中填入自有设备的 10 位 Node ID 及备注（建议保留网络控制器 ID）
+   - 配置企业微信推送通道（wecom_aibot 智能机器人长连接 和/或 wecom_bot 群机器人 Webhook）
+2. 修改配置后重启长连接服务：systemctl restart zt-moon-aibot.service
+3. 查看运行状态：zt-moon-guard status
+4. 绑定与验证：
+   - 智能机器人长连接：在企业微信单聊向机器人发送 /bind，再发送 /help 与 /test card
+   - 群机器人 Webhook：执行 zt-moon-guard test-notify
+EOF

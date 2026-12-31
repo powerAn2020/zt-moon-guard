@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+CONFIG_PATH = "/etc/zt-moon-monitor/config.json"
+STATE_PATH = "/var/lib/zt-moon-monitor/state.json"
+LOCK_PATH = "/var/lib/zt-moon-monitor/guard.lock"
+LOG_PATH = "/var/log/zt-moon-monitor.log"
+AIBOT_SOCK_PATH = "/run/zt-moon-aibot.sock"
+NFT_TABLE = "zt_moon_guard"
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+
+def now_ts() -> int:
+    return int(time.time())
+
+
+def fmt_ts(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg: str) -> None:
+    line = f"[{fmt_ts(now_ts())}] {msg}\n"
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def load_json(path: str, default):
+    if not os.path.exists(path):
+        return default
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path: str, data, mode: int = 0o600) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def run_cmd(args, stdin_text=None, check=False):
+    return subprocess.run(
+        args, input=stdin_text, capture_output=True, text=True, check=check
+    )
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        print(f"配置文件不存在: {CONFIG_PATH}", file=sys.stderr)
+        sys.exit(1)
+    return load_json(CONFIG_PATH, {})
+
+
+def load_state():
+    st = load_json(STATE_PATH, {})
+    st.setdefault("banned_ips", {})
+    st.setdefault("last_alerts", {})
+    st.setdefault(
+        "traffic", {"last_in": None, "last_out": None, "last_ts": None, "samples": []}
+    )
+    return st
+
+
+def get_wecom_url(cfg) -> str:
+    bot = cfg.get("wecom_bot", {})
+    key = (bot.get("key") or "").strip()
+    if not key or key.startswith("REPLACE_WITH_"):
+        return ""
+    if key.startswith("http://") or key.startswith("https://"):
+        return key
+    tpl = (
+        bot.get("url_template")
+        or "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
+    ).strip()
+    return tpl.format(key=key)
+
+
+def is_aibot_configured(cfg) -> bool:
+    ab = cfg.get("wecom_aibot", {})
+    if not ab.get("enabled", True):
+        return False
+    bid = (ab.get("bot_id") or "").strip()
+    sec = (ab.get("secret") or "").strip()
+    return bool(
+        bid
+        and sec
+        and not bid.startswith("REPLACE_WITH_")
+        and not sec.startswith("REPLACE_WITH_")
+    )
+
+
+def aibot_rpc(payload: dict, timeout: float = 12.0) -> dict:
+    if not os.path.exists(AIBOT_SOCK_PATH):
+        return {"ok": False, "error": "zt-moon-aibot 守护进程未运行（socket 不存在）"}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(AIBOT_SOCK_PATH)
+            s.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            s.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                data = s.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def send_wecom_webhook(cfg, content: str) -> tuple[bool, str]:
+    url = get_wecom_url(cfg)
+    if not url:
+        return False, "未配置"
+    payload = json.dumps(
+        {"msgtype": "markdown", "markdown": {"content": content}}, ensure_ascii=False
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                res = json.loads(body)
+                if res.get("errcode", 0) == 0:
+                    return True, body
+                return False, f"返回错误: {body}"
+            except json.JSONDecodeError:
+                return 200 <= resp.status < 300, body
+    except urllib.error.URLError as e:
+        return False, str(e)
+
+
+def send_wecom_aibot(cfg, content: str, template_card: dict | None = None) -> tuple[bool, str]:
+    if not is_aibot_configured(cfg):
+        return False, "未配置"
+    if template_card:
+        res = aibot_rpc({"action": "send_card", "template_card": template_card})
+        if res.get("ok"):
+            return True, json.dumps(res.get("response", {}), ensure_ascii=False)
+        log(f"智能机器人卡片发送失败，降级为 Markdown: {res}")
+    res = aibot_rpc({"action": "send", "content": content})
+    if res.get("ok"):
+        return True, json.dumps(res.get("response", {}), ensure_ascii=False)
+    return False, json.dumps(res.get("response") or res.get("error"), ensure_ascii=False)
+
+
+def build_unknown_node_card(host: str, port: int, node_id: str, version: str, latency, ips: list[str], action_summary: str, is_demo: bool = False) -> dict:
+    ip_str = ", ".join(ips[:3]) + (f" 等{len(ips)}个" if len(ips) > 3 else "")
+    prefix = "demo_" if is_demo else ""
+    buttons = [
+        {"text": "加白并解封", "style": 1, "key": f"{prefix}allow:{node_id}"},
+    ]
+    if len(ips) == 1:
+        buttons.append({"text": "仅解封IP", "style": 2, "key": f"{prefix}unban:{ips[0]}"})
+    buttons.append({"text": "保持封禁", "style": 2, "key": f"{prefix}ignore:{node_id}"})
+
+    return {
+        "card_type": "button_interaction",
+        "main_title": {
+            "title": ("🧪 [测试] 陌生节点接入告警" if is_demo else "⚠️ ZeroTier Moon 陌生节点告警"),
+            "desc": f"{host} | {port}/udp",
+        },
+        "horizontal_content_list": [
+            {"keyname": "节点 ID", "value": f"{node_id} (v{version}, {latency}ms)"[:64]},
+            {"keyname": "来源 IP", "value": (ip_str or "-")[:64]},
+            {"keyname": "当前处置", "value": action_summary[:64]},
+        ],
+        "button_list": buttons,
+        "task_id": f"{prefix}moon_node_{node_id}_{now_ts()}",
+    }
+
+
+def send_notifications(cfg, title: str, lines: list, template_card: dict | None = None) -> list[tuple[str, bool, str]]:
+    content = f"**{title}**\n" + "\n".join(lines)
+    results = []
+    if get_wecom_url(cfg):
+        ok, detail = send_wecom_webhook(cfg, content)
+        results.append(("wecom_bot", ok, detail))
+    if is_aibot_configured(cfg):
+        ok, detail = send_wecom_aibot(cfg, content, template_card=template_card)
+        results.append(("wecom_aibot", ok, detail))
+    if not results:
+        log("未配置任何推送通道（wecom_bot / wecom_aibot），跳过推送")
+    return results
+
+
+def can_alert(state, alert_key: str, cooldown: int, now: int) -> bool:
+    last = state["last_alerts"].get(alert_key, 0)
+    if now - last < cooldown:
+        return False
+    state["last_alerts"][alert_key] = now
+    return True
+
+
+def ensure_nft(port: int) -> None:
+    if run_cmd(["nft", "list", "table", "inet", NFT_TABLE]).returncode == 0:
+        return
+    ruleset = f"""
+table inet {NFT_TABLE} {{
+    set banned_v4 {{
+        type ipv4_addr
+        flags timeout
+    }}
+    set banned_v6 {{
+        type ipv6_addr
+        flags timeout
+    }}
+    counter moon_in {{}}
+    counter moon_out {{}}
+
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        udp dport {port} ip saddr @banned_v4 drop
+        udp dport {port} ip6 saddr @banned_v6 drop
+        udp dport {port} counter name "moon_in"
+    }}
+
+    chain output {{
+        type filter hook output priority -10; policy accept;
+        udp sport {port} counter name "moon_out"
+    }}
+}}
+"""
+    res = run_cmd(["nft", "-f", "-"], stdin_text=ruleset)
+    if res.returncode != 0:
+        raise RuntimeError(f"初始化 nftables 失败: {res.stderr.strip()}")
+    log(f"已创建 nftables 表 inet {NFT_TABLE} (端口 {port}/udp)")
+
+
+def nft_set_name(ip: str) -> str:
+    return "banned_v6" if ipaddress.ip_address(ip).version == 6 else "banned_v4"
+
+
+def nft_ban_ip(ip: str, timeout_sec: int, node_id: str) -> None:
+    sname = nft_set_name(ip)
+    ttl = max(60, int(timeout_sec))
+    elem = f'{{ {ip} timeout {ttl}s comment "{node_id}" }}'
+    run_cmd(["nft", "delete", "element", "inet", NFT_TABLE, sname, f"{{ {ip} }}"])
+    res = run_cmd(["nft", "add", "element", "inet", NFT_TABLE, sname, elem])
+    if res.returncode != 0:
+        raise RuntimeError(f"nft 封禁 {ip} 失败: {res.stderr.strip()}")
+
+
+def nft_unban_ip(ip: str) -> bool:
+    try:
+        sname = nft_set_name(ip)
+    except ValueError:
+        return False
+    res = run_cmd(["nft", "delete", "element", "inet", NFT_TABLE, sname, f"{{ {ip} }}"])
+    return res.returncode == 0
+
+
+def nft_read_counters() -> tuple[int, int]:
+    res = run_cmd(["nft", "-j", "list", "counters", "table", "inet", NFT_TABLE])
+    if res.returncode != 0:
+        return 0, 0
+    in_b, out_b = 0, 0
+    try:
+        data = json.loads(res.stdout)
+        for item in data.get("nftables", []):
+            c = item.get("counter")
+            if not c:
+                continue
+            if c.get("name") == "moon_in":
+                in_b = int(c.get("bytes", 0))
+            elif c.get("name") == "moon_out":
+                out_b = int(c.get("bytes", 0))
+    except (json.JSONDecodeError, ValueError, TypeError):
+        pass
+    return in_b, out_b
+
+
+def parse_public_ip(path_addr: str):
+    if not path_addr or "/" not in path_addr:
+        return None
+    ip_str = path_addr.rsplit("/", 1)[0].strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return None
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    ):
+        return None
+    return str(ip_obj)
+
+
+def get_zt_data():
+    info_res = run_cmd(["zerotier-cli", "info", "-j"], check=True)
+    peers_res = run_cmd(["zerotier-cli", "peers", "-j"], check=True)
+    return json.loads(info_res.stdout), json.loads(peers_res.stdout)
+
+
+def do_check(cfg, state):
+    now = now_ts()
+    port = int(cfg.get("moon_port", 9993))
+    ensure_nft(port)
+
+    banned = state["banned_ips"]
+    for ip in [k for k, v in banned.items() if now >= int(v.get("expires_at", 0))]:
+        meta = banned.pop(ip)
+        nft_unban_ip(ip)
+        log(f"自动解封到期 IP: {ip} (原节点: {meta.get('node_id')})")
+    for ip, meta in banned.items():
+        rem = int(meta.get("expires_at", 0)) - now
+        if rem > 0:
+            nft_ban_ip(ip, rem, meta.get("node_id", "unknown"))
+
+    info, peers = get_zt_data()
+    self_addr = (info.get("address") or "").lower()
+    zt_clock = int(info.get("clock", now * 1000))
+    allowed_nodes = {k.lower(): v for k, v in cfg.get("allowed_nodes", {}).items()}
+    ban_cfg = cfg.get("ban", {})
+    ban_enabled = bool(ban_cfg.get("enabled", True))
+    ban_duration_sec = int(float(ban_cfg.get("duration_hours", 24)) * 3600)
+    active_window_ms = int(ban_cfg.get("active_peer_window_sec", 300)) * 1000
+    ban_cooldown = int(ban_cfg.get("alert_cooldown_sec", 1800))
+
+    protected_ips = set()
+    active_leafs = []
+    unknown_active = []
+
+    for p in peers:
+        addr = (p.get("address") or "").lower()
+        role = p.get("role", "")
+        paths = p.get("paths") or []
+        is_allowed = (addr == self_addr) or (role != "LEAF") or (addr in allowed_nodes)
+
+        peer_active_ips = []
+        latest_rx = 0
+        for path in paths:
+            rx = int(path.get("lastReceive") or 0)
+            if rx > latest_rx:
+                latest_rx = rx
+            ip = parse_public_ip(path.get("address", ""))
+            if not ip:
+                continue
+            if is_allowed:
+                protected_ips.add(ip)
+            elif path.get("active") and (zt_clock - rx) <= active_window_ms:
+                peer_active_ips.append(ip)
+
+        if role == "LEAF" and latest_rx > 0 and (zt_clock - latest_rx) <= active_window_ms:
+            active_leafs.append({
+                "address": addr,
+                "note": allowed_nodes.get(addr, "未登记陌生节点"),
+                "allowed": is_allowed,
+                "latency": p.get("latency", -1),
+            })
+
+        if not is_allowed and peer_active_ips:
+            unknown_active.append({
+                "address": addr,
+                "latency": p.get("latency", -1),
+                "version": p.get("version", "-"),
+                "ips": sorted(set(peer_active_ips)),
+            })
+
+    host = socket.gethostname()
+    for u in unknown_active:
+        node_id = u["address"]
+        actions = []
+        short_actions = []
+        for ip in u["ips"]:
+            if not ban_enabled:
+                actions.append(f"`{ip}` (仅告警，未开启封禁)")
+                short_actions.append("仅告警(未开封禁)")
+            elif ip in protected_ips:
+                actions.append(f"`{ip}` (与白名单设备共用公网IP，跳过封禁)")
+                short_actions.append("共用白名单IP已跳过")
+                log(f"警告: 陌生节点 {node_id} 与白名单共用 IP {ip}，跳过封禁")
+            else:
+                expires_at = now + ban_duration_sec
+                nft_ban_ip(ip, ban_duration_sec, node_id)
+                banned[ip] = {
+                    "node_id": node_id,
+                    "banned_at": now,
+                    "expires_at": expires_at,
+                }
+                actions.append(f"`{ip}` (已通过 nftables 封禁 {port}/udp 至 {fmt_ts(expires_at)})")
+                short_actions.append(f"已封禁{ban_cfg.get('duration_hours', 24)}h")
+                log(f"封禁陌生节点 {node_id} 来源 IP {ip} ({port}/udp)，到期 {fmt_ts(expires_at)}")
+
+        if can_alert(state, f"node:{node_id}", ban_cooldown, now):
+            card = build_unknown_node_card(
+                host,
+                port,
+                node_id,
+                u["version"],
+                u["latency"],
+                u["ips"],
+                " / ".join(dict.fromkeys(short_actions)),
+            )
+            results = send_notifications(
+                cfg,
+                "⚠️ ZeroTier Moon 检测到陌生节点接入",
+                [
+                    f"> 主机：`{host}`（端口 `{port}/udp`）",
+                    f"> 陌生节点 ID：`{node_id}`（版本 `{u['version']}`，延迟 `{u['latency']}ms`）",
+                    "> 处理结果：" + "；".join(actions),
+                    f"> 快捷指令：`/allow {node_id} 备注`",
+                ],
+                template_card=card,
+            )
+            log(f"推送陌生节点告警 ({node_id}): {results}")
+
+    in_b, out_b = nft_read_counters()
+    tr = state["traffic"]
+    if tr["last_ts"] is not None and now > tr["last_ts"]:
+        dt = now - tr["last_ts"]
+        din = in_b - tr["last_in"] if in_b >= tr["last_in"] else in_b
+        dout = out_b - tr["last_out"] if out_b >= tr["last_out"] else out_b
+        total_delta = din + dout
+        tr["samples"].append({"ts": now, "dt": dt, "in": din, "out": dout})
+        cutoff = now - 3600
+        tr["samples"] = [s for s in tr["samples"] if s["ts"] >= cutoff]
+
+        rate_mb_s = (total_delta / dt) / (1024 * 1024)
+        hourly_mb = sum(s["in"] + s["out"] for s in tr["samples"]) / (1024 * 1024)
+
+        tr_cfg = cfg.get("traffic", {})
+        rate_th = float(tr_cfg.get("rate_mb_per_sec_threshold", 5.0))
+        hourly_th = float(tr_cfg.get("hourly_mb_threshold", 1024))
+        tr_cooldown = int(tr_cfg.get("alert_cooldown_sec", 1800))
+
+        reasons = []
+        if rate_mb_s >= rate_th:
+            reasons.append(f"当前速率 `{rate_mb_s:.2f} MB/s` ≥ 阈值 `{rate_th} MB/s`")
+        if hourly_mb >= hourly_th:
+            reasons.append(f"近1小时流量 `{hourly_mb:.1f} MB` ≥ 阈值 `{hourly_th:.0f} MB`")
+
+        if reasons and can_alert(state, "traffic:high", tr_cooldown, now):
+            peer_summary = "、".join(
+                f"`{x['address']}`({x['note']})" for x in active_leafs
+            ) or "无"
+            results = send_notifications(
+                cfg,
+                "🚨 ZeroTier Moon 流量异常告警",
+                [
+                    f"> 主机：`{host}`（端口 `{port}/udp`）",
+                    "> 触发原因：" + "；".join(reasons),
+                    f"> 本次周期（{dt}s）：入站 `{din/1048576:.2f} MB` / 出站 `{dout/1048576:.2f} MB`",
+                    f"> 近1小时累计：`{hourly_mb:.1f} MB`",
+                    f"> 当前活跃节点：{peer_summary}",
+                    "> 快捷指令：`/status` 查看详情，`/threshold` 调整阈值",
+                ],
+            )
+            log(f"推送流量异常告警: reasons={reasons} results={results}")
+
+    tr["last_in"] = in_b
+    tr["last_out"] = out_b
+    tr["last_ts"] = now
+    state["last_alerts"] = {
+        k: v for k, v in state["last_alerts"].items() if now - v < 86400
+    }
+    save_json(STATE_PATH, state)
+
+
+def do_status(cfg, state):
+    now = now_ts()
+    port = int(cfg.get("moon_port", 9993))
+    ensure_nft(port)
+    info, peers = get_zt_data()
+    zt_clock = int(info.get("clock", now * 1000))
+    allowed = {k.lower(): v for k, v in cfg.get("allowed_nodes", {}).items()}
+    in_b, out_b = nft_read_counters()
+    samples = [s for s in state["traffic"].get("samples", []) if s["ts"] >= now - 3600]
+    hourly_mb = sum(s["in"] + s["out"] for s in samples) / (1024 * 1024)
+    last_rate = (
+        ((samples[-1]["in"] + samples[-1]["out"]) / max(samples[-1]["dt"], 1)) / 1048576
+        if samples
+        else 0.0
+    )
+
+    ab_cfg = cfg.get("wecom_aibot", {})
+    if is_aibot_configured(cfg):
+        rpc = aibot_rpc({"action": "status"}, timeout=3.0)
+        ws_state = "长连接在线" if rpc.get("connected") else f"未连接({rpc.get('error', '等待建连')})"
+        cid = (ab_cfg.get("chatid") or "").strip() or "未绑定"
+        admins = ",".join(ab_cfg.get("admin_users") or []) or "未锁定"
+        ab_desc = f"已配置 | {ws_state} | chatid={cid} | admins={admins}"
+    else:
+        ab_desc = "未配置 (填写 wecom_aibot.bot_id 与 secret)"
+
+    tr_cfg = cfg.get("traffic", {})
+    print(f"=== ZeroTier Moon Guard 状态 ({fmt_ts(now)}) ===")
+    print(f"防火墙后端: nftables (table inet {NFT_TABLE}) | 监控端口: {port}/udp")
+    print(f"自动封禁: {'开启' if cfg.get('ban', {}).get('enabled', True) else '关闭'} ({cfg.get('ban', {}).get('duration_hours', 24)}h)")
+    print(f"流量阈值: 速率 ≥ {tr_cfg.get('rate_mb_per_sec_threshold', 5.0)} MB/s 或 1小时 ≥ {tr_cfg.get('hourly_mb_threshold', 1024)} MB")
+    print(f"通知通道 1 [wecom_bot Webhook]: {'已配置' if get_wecom_url(cfg) else '未配置'}")
+    print(f"通知通道 2 [wecom_aibot 长连接]: {ab_desc}")
+    print(f"累计计数(自建表): 入站 {in_b/1048576:.2f} MB / 出站 {out_b/1048576:.2f} MB")
+    print(f"最近速率: {last_rate:.3f} MB/s | 近1小时流量: {hourly_mb:.2f} MB")
+    print("\n--- 当前在线节点 ---")
+    for p in peers:
+        addr = (p.get("address") or "").lower()
+        role = p.get("role", "")
+        paths = p.get("paths") or []
+        ips = sorted({path.get("address", "") for path in paths if path.get("active")})
+        if role != "LEAF":
+            tag = role
+        elif addr in allowed:
+            tag = f"白名单({allowed[addr]})"
+        else:
+            tag = "⚠️ 陌生节点"
+        latest_rx = max((int(path.get("lastReceive") or 0) for path in paths), default=0)
+        age = f"{(zt_clock - latest_rx)//1000}s前" if latest_rx else "无收包"
+        print(f"  {addr}  [{tag}]  latency={p.get('latency')}ms  rx={age}  paths={','.join(ips) or '-'}")
+
+    online_addrs = {(p.get("address") or "").lower() for p in peers if p.get("paths")}
+    print(f"\n--- 白名单节点 (共 {len(allowed)} 个) ---")
+    if not allowed:
+        print("  (无)")
+    else:
+        for nid, note in allowed.items():
+            st_tag = "在线" if nid in online_addrs else "离线"
+            print(f"  {nid}  [{st_tag}]  {note}")
+
+    print("\n--- 当前封禁 IP ---")
+    banned = state.get("banned_ips", {})
+    if not banned:
+        print("  (无)")
+    else:
+        for ip, meta in banned.items():
+            rem = max(0, int(meta.get("expires_at", 0)) - now)
+            print(f"  {ip}  node={meta.get('node_id')}  剩余 {rem//3600}h{(rem%3600)//60}m (到期 {fmt_ts(int(meta.get('expires_at', 0)))})")
+
+
+def do_banned(state):
+    now = now_ts()
+    banned = state.get("banned_ips", {})
+    print(f"=== 当前封禁 IP (共 {len(banned)} 个) ===")
+    if not banned:
+        print("  (无)")
+        return
+    for ip, meta in banned.items():
+        rem = max(0, int(meta.get("expires_at", 0)) - now)
+        print(f"  {ip}  node={meta.get('node_id')}  剩余 {rem//3600}h{(rem%3600)//60}m (到期 {fmt_ts(int(meta.get('expires_at', 0)))})")
+
+
+def do_log(n: int):
+    n = max(1, min(n, 50))
+    if not os.path.exists(LOG_PATH):
+        print("(暂无日志)")
+        return
+    with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    print(f"=== 最近 {min(n, len(lines))} 条日志 ===")
+    for line in lines[-n:]:
+        print(line.rstrip("\n"))
+
+
+def do_ban_toggle(cfg, arg: str | None):
+    ban_cfg = cfg.setdefault("ban", {})
+    if arg is None:
+        st = "开启" if ban_cfg.get("enabled", True) else "关闭"
+        print(f"当前自动封禁状态：{st}（封禁时长 {ban_cfg.get('duration_hours', 24)}h）")
+        return
+    val = arg.strip().lower()
+    if val in ("on", "true", "1", "enable"):
+        ban_cfg["enabled"] = True
+    elif val in ("off", "false", "0", "disable"):
+        ban_cfg["enabled"] = False
+    else:
+        print("参数错误，用法: zt-moon-guard ban [on|off]", file=sys.stderr)
+        sys.exit(1)
+    save_json(CONFIG_PATH, cfg, mode=0o600)
+    st = "开启" if ban_cfg["enabled"] else "关闭"
+    log(f"自动封禁开关已修改为: {st}")
+    print(f"已将自动封禁设为：{st}")
+
+
+def do_threshold(cfg, args: list[str]):
+    tr_cfg = cfg.setdefault("traffic", {})
+    if not args:
+        print(
+            f"当前流量告警阈值：瞬时速率 ≥ {tr_cfg.get('rate_mb_per_sec_threshold', 5.0)} MB/s，"
+            f"近1小时累计 ≥ {tr_cfg.get('hourly_mb_threshold', 1024)} MB"
+        )
+        return
+    try:
+        rate = float(args[0])
+        if rate <= 0:
+            raise ValueError("速率必须大于 0")
+        tr_cfg["rate_mb_per_sec_threshold"] = rate
+        if len(args) >= 2:
+            hourly = float(args[1])
+            if hourly <= 0:
+                raise ValueError("小时流量必须大于 0")
+            tr_cfg["hourly_mb_threshold"] = hourly
+    except ValueError as e:
+        print(f"参数无效: {e}；用法: zt-moon-guard threshold <速率MB/s> [小时流量MB]", file=sys.stderr)
+        sys.exit(1)
+    save_json(CONFIG_PATH, cfg, mode=0o600)
+    log(f"流量阈值已调整: rate={tr_cfg['rate_mb_per_sec_threshold']} MB/s, hourly={tr_cfg['hourly_mb_threshold']} MB")
+    print(
+        f"已更新流量告警阈值：瞬时速率 ≥ {tr_cfg['rate_mb_per_sec_threshold']} MB/s，"
+        f"近1小时累计 ≥ {tr_cfg['hourly_mb_threshold']} MB"
+    )
+
+
+def do_allow(cfg, state, node_id: str, note: str):
+    nid = node_id.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{10}", nid):
+        print(f"无效的 ZeroTier Node ID（应为 10 位十六进制）: {node_id}", file=sys.stderr)
+        sys.exit(1)
+    cfg.setdefault("allowed_nodes", {})[nid] = note or "手动加入白名单"
+    save_json(CONFIG_PATH, cfg, mode=0o600)
+    unbanned = []
+    for ip, meta in list(state["banned_ips"].items()):
+        if (meta.get("node_id") or "").lower() == nid:
+            nft_unban_ip(ip)
+            state["banned_ips"].pop(ip, None)
+            unbanned.append(ip)
+    save_json(STATE_PATH, state)
+    log(f"已添加白名单节点 {nid} ({cfg['allowed_nodes'][nid]}), 自动解封: {unbanned}")
+    print(f"已将 {nid} 加入白名单（备注：{cfg['allowed_nodes'][nid]}）" + (f"，并解封 IP: {', '.join(unbanned)}" if unbanned else ""))
+
+
+def do_revoke(cfg, node_id: str):
+    nid = node_id.strip().lower()
+    if nid in cfg.get("allowed_nodes", {}):
+        del cfg["allowed_nodes"][nid]
+        save_json(CONFIG_PATH, cfg, mode=0o600)
+        log(f"已从白名单移除节点 {nid}")
+        print(f"已从白名单移除 {nid}")
+    else:
+        print(f"节点 {nid} 不在白名单中")
+
+
+def do_unban(state, target: str):
+    if target == "all":
+        ips = list(state["banned_ips"].keys())
+        for ip in ips:
+            nft_unban_ip(ip)
+            state["banned_ips"].pop(ip, None)
+        save_json(STATE_PATH, state)
+        log(f"手动清空全部封禁: {ips}")
+        print(f"已解封全部 IP ({len(ips)} 个)")
+    else:
+        removed_nft = nft_unban_ip(target)
+        removed_st = state["banned_ips"].pop(target, None) is not None
+        save_json(STATE_PATH, state)
+        log(f"手动解封 IP {target}: nft={removed_nft}, state={removed_st}")
+        print(f"已解封 {target}" if (removed_nft or removed_st) else f"未在封禁列表中找到 {target}")
+
+
+USAGE = "用法: zt-moon-guard {check|status|list|banned|log [N]|allow <node_id> [备注]|revoke <node_id>|unban <ip|all>|ban [on|off]|threshold [速率] [小时MB]|test-notify|test-card}"
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(USAGE)
+        sys.exit(1)
+    cmd = sys.argv[1]
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    with open(LOCK_PATH, "w", encoding="utf-8") as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        cfg = load_config()
+        state = load_state()
+
+        if cmd == "check":
+            do_check(cfg, state)
+        elif cmd == "status":
+            do_status(cfg, state)
+        elif cmd in ("list", "whitelist"):
+            allowed = cfg.get("allowed_nodes", {})
+            print(f"=== 白名单节点 (共 {len(allowed)} 个，来源: {CONFIG_PATH}) ===")
+            for nid, note in allowed.items():
+                print(f"  {nid}  {note}")
+        elif cmd == "banned":
+            do_banned(state)
+        elif cmd == "log":
+            n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 15
+            do_log(n)
+        elif cmd == "ban":
+            do_ban_toggle(cfg, sys.argv[2] if len(sys.argv) >= 3 else None)
+        elif cmd == "threshold":
+            do_threshold(cfg, sys.argv[2:])
+        elif cmd == "allow" and len(sys.argv) >= 3:
+            do_allow(cfg, state, sys.argv[2], " ".join(sys.argv[3:]).strip())
+        elif cmd == "revoke" and len(sys.argv) >= 3:
+            do_revoke(cfg, sys.argv[2])
+        elif cmd == "unban" and len(sys.argv) >= 3:
+            do_unban(state, sys.argv[2])
+        elif cmd == "test-notify":
+            results = send_notifications(
+                cfg,
+                "✅ ZeroTier Moon 监控测试推送",
+                [
+                    f"> 主机：`{socket.gethostname()}`（端口 `{cfg.get('moon_port', 9993)}/udp`）",
+                    f"> 时间：`{fmt_ts(now_ts())}`",
+                    "> 状态：通知通道测试成功！",
+                ],
+            )
+            if not results:
+                print("尚未配置任何通道，请编辑 /etc/zt-moon-monitor/config.json")
+                sys.exit(1)
+            all_ok = True
+            for ch, ok, detail in results:
+                print(f"[{ch}] ok={ok} response={detail}")
+                if not ok:
+                    all_ok = False
+            sys.exit(0 if all_ok else 1)
+        elif cmd == "test-card":
+            port = int(cfg.get("moon_port", 9993))
+            card = build_unknown_node_card(
+                socket.gethostname(),
+                port,
+                "deadbeef00",
+                "1.16.2",
+                18,
+                ["203.0.113.99"],
+                "模拟测试(未真实封禁)",
+                is_demo=True,
+            )
+            ok, detail = send_wecom_aibot(cfg, "测试卡片发送失败", template_card=card)
+            print(f"[wecom_aibot card] ok={ok} response={detail}")
+            sys.exit(0 if ok else 1)
+        else:
+            print(f"参数错误，{USAGE}", file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

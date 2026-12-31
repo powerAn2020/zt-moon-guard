@@ -1,0 +1,8 @@
+[Unit]
+Description=ZeroTier Moon Bandwidth & Unknown Peer Guard (nftables)
+After=network-online.target zerotier-one.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zt-moon-guard check

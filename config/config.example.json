@@ -1,0 +1,33 @@
+{
+  "moon_port": 9993,
+  "wecom_bot": {
+    "key": "REPLACE_WITH_YOUR_WEBHOOK_KEY",
+    "url_template": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
+  },
+  "wecom_aibot": {
+    "enabled": true,
+    "ws_url": "wss://openws.work.weixin.qq.com",
+    "bot_id": "REPLACE_WITH_YOUR_BOT_ID",
+    "secret": "REPLACE_WITH_YOUR_BOT_SECRET",
+    "chatid": "",
+    "chat_type": 1,
+    "admin_users": [],
+    "auto_bind_first_chat": true,
+    "heartbeat_sec": 30
+  },
+  "allowed_nodes": {
+    "0123456789": "ZeroTier 网络控制器（网络ID前10位）",
+    "abcdef0123": "示例设备-笔记本"
+  },
+  "ban": {
+    "enabled": true,
+    "duration_hours": 24,
+    "active_peer_window_sec": 300,
+    "alert_cooldown_sec": 1800
+  },
+  "traffic": {
+    "rate_mb_per_sec_threshold": 5.0,
+    "hourly_mb_threshold": 1024,
+    "alert_cooldown_sec": 1800
+  }
+}

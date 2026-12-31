@@ -1,0 +1,10 @@
+config/config.json
+config.json
+state.json
+*.log
+*.secret
+*.moon
+__pycache__/
+*.pyc
+.env*
+.DS_Store

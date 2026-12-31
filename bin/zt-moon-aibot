@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+import asyncio
+import json
+import os
+import shlex
+import signal
+import subprocess
+import time
+import uuid
+from datetime import datetime
+
+import websockets
+
+CONFIG_PATH = "/etc/zt-moon-monitor/config.json"
+LOG_PATH = "/var/log/zt-moon-monitor.log"
+SOCK_PATH = "/run/zt-moon-aibot.sock"
+GUARD_BIN = "/usr/local/bin/zt-moon-guard"
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+HELP_MD = """**📖 ZeroTier Moon Guard 指令手册**
+> 权限：仅限单聊管理员；所有指令必须以 `/` 开头
+
+**1. 状态与查询**
+- `/help` — 显示本指令帮助菜单
+- `/status` — 查看运行状态、在线节点、白名单、封禁与流量
+- `/list` — 查看完整白名单节点列表
+- `/banned` — 查看当前已封禁 IP 及剩余解封时间
+- `/log [N]` — 查看最近 N 条日志（默认 15，最大 50）
+
+**2. 白名单与封禁管理**
+- `/allow <node_id> [备注]` — 将节点加入白名单并自动解封其关联 IP
+- `/revoke <node_id>` — 将节点从白名单移除
+- `/unban <ip|all>` — 手动解封指定 IP 或清空全部封禁
+
+**3. 策略控制与测试**
+- `/ban [on|off]` — 查看或开关陌生节点自动封禁
+- `/threshold [速率MB/s] [小时MB]` — 查看或调整流量告警阈值（例：`/threshold 8 2048`）
+- `/bind` — 将当前单聊设为告警接收会话
+- `/test [card]` — 发送测试通知（加 `card` 发送按钮交互测试卡片）"""
+
+
+def now_ts() -> int:
+    return int(time.time())
+
+
+def fmt_ts(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg: str) -> None:
+    line = f"[{fmt_ts(now_ts())}] [aibot] {msg}\n"
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def load_config() -> dict:
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(cfg: dict) -> None:
+    tmp = f"{CONFIG_PATH}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def is_configured(aibot_cfg: dict) -> bool:
+    if not aibot_cfg.get("enabled", True):
+        return False
+    bid = (aibot_cfg.get("bot_id") or "").strip()
+    sec = (aibot_cfg.get("secret") or "").strip()
+    if not bid or not sec:
+        return False
+    if bid.startswith("REPLACE_WITH_") or sec.startswith("REPLACE_WITH_"):
+        return False
+    return True
+
+
+def is_admin_single_chat(cfg: dict, chattype: str, userid: str) -> bool:
+    if chattype != "single" or not userid:
+        return False
+    ab = cfg.get("wecom_aibot", {})
+    admins = [u.strip() for u in (ab.get("admin_users") or []) if isinstance(u, str) and u.strip()]
+    if admins:
+        return userid in admins
+    bound_chat = (ab.get("chatid") or "").strip()
+    if bound_chat and int(ab.get("chat_type", 1)) == 1:
+        return userid == bound_chat
+    return False
+
+
+def run_guard(args: list[str]) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            [GUARD_BIN] + args,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out = (res.stdout or res.stderr or "(无输出)").strip()
+        return res.returncode == 0, out
+    except Exception as e:
+        return False, str(e)
+
+
+class WeComAIBotDaemon:
+    def __init__(self):
+        self.ws = None
+        self.connected = False
+        self.pending: dict[str, asyncio.Future] = {}
+        self.stop_event = asyncio.Event()
+        self.send_lock = asyncio.Lock()
+
+    async def send_frame(self, frame: dict, wait_reply: bool = True, timeout: float = 10.0) -> dict:
+        if not self.ws or not self.connected:
+            return {"errcode": -1, "errmsg": "长连接未就绪"}
+        req_id = frame.setdefault("headers", {}).setdefault("req_id", uuid.uuid4().hex)
+        fut = None
+        if wait_reply:
+            fut = asyncio.get_running_loop().create_future()
+            self.pending[req_id] = fut
+        try:
+            async with self.send_lock:
+                await self.ws.send(json.dumps(frame, ensure_ascii=False))
+            if not wait_reply:
+                return {"errcode": 0, "errmsg": "sent"}
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {"errcode": -2, "errmsg": "等待企业微信响应超时"}
+        except Exception as e:
+            return {"errcode": -3, "errmsg": str(e)}
+        finally:
+            if wait_reply:
+                self.pending.pop(req_id, None)
+
+    async def send_proactive(self, body_extra: dict, chatid: str = "", chat_type: int | None = None) -> dict:
+        cfg = load_config()
+        aibot_cfg = cfg.get("wecom_aibot", {})
+        target_chat = (chatid or aibot_cfg.get("chatid") or "").strip()
+        if not target_chat:
+            return {"errcode": -4, "errmsg": "chatid 未配置"}
+        ctype = int(aibot_cfg.get("chat_type", 1) if chat_type is None else chat_type)
+        body = {"chatid": target_chat, "chat_type": ctype}
+        body.update(body_extra)
+        frame = {
+            "cmd": "aibot_send_msg",
+            "headers": {"req_id": f"send-{uuid.uuid4().hex}"},
+            "body": body,
+        }
+        return await self.send_frame(frame, wait_reply=True, timeout=10.0)
+
+    async def dispatch_command(self, userid: str, raw_text: str) -> str | None:
+        text = raw_text.strip()
+        if not text.startswith("/"):
+            return None
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            tokens = text.split()
+        if not tokens:
+            return None
+        cmd = tokens[0][1:].lower()
+        args = tokens[1:]
+
+        if cmd == "help":
+            return HELP_MD
+
+        if cmd == "status":
+            _, out = await asyncio.to_thread(run_guard, ["status"])
+            return f"```\n{out[:3800]}\n```"
+
+        if cmd == "list":
+            _, out = await asyncio.to_thread(run_guard, ["list"])
+            return f"```\n{out[:3800]}\n```"
+
+        if cmd == "banned":
+            _, out = await asyncio.to_thread(run_guard, ["banned"])
+            return f"```\n{out[:3800]}\n```"
+
+        if cmd == "log":
+            n = args[0] if args and args[0].isdigit() else "15"
+            _, out = await asyncio.to_thread(run_guard, ["log", n])
+            return f"```\n{out[:3800]}\n```"
+
+        if cmd == "allow":
+            if not args:
+                return "用法：`/allow <10位NodeID> [设备备注]`"
+            ok, out = await asyncio.to_thread(run_guard, ["allow"] + args)
+            return f"{'✅' if ok else '❌'} {out}"
+
+        if cmd == "revoke":
+            if not args:
+                return "用法：`/revoke <10位NodeID>`"
+            ok, out = await asyncio.to_thread(run_guard, ["revoke", args[0]])
+            return f"{'✅' if ok else '❌'} {out}"
+
+        if cmd == "unban":
+            if not args:
+                return "用法：`/unban <IP|all>`"
+            ok, out = await asyncio.to_thread(run_guard, ["unban", args[0]])
+            return f"{'✅' if ok else '❌'} {out}"
+
+        if cmd == "ban":
+            if args and args[0].lower() not in ("on", "off"):
+                return "用法：`/ban`（查看）或 `/ban on` / `/ban off`"
+            ok, out = await asyncio.to_thread(run_guard, ["ban"] + (args[:1] if args else []))
+            return f"{'✅' if ok else '❌'} {out}"
+
+        if cmd == "threshold":
+            ok, out = await asyncio.to_thread(run_guard, ["threshold"] + args[:2])
+            return f"{'✅' if ok else '❌'} {out}"
+
+        if cmd == "bind":
+            cfg = load_config()
+            ab = cfg.setdefault("wecom_aibot", {})
+            ab["chatid"] = userid
+            ab["chat_type"] = 1
+            admins = ab.setdefault("admin_users", [])
+            if userid not in admins:
+                admins.append(userid)
+            save_config(cfg)
+            log(f"管理员 {userid} 执行 /bind 绑定告警会话")
+            return f"**✅ 已绑定单聊告警会话**\n> 管理员/会话：`{userid}`"
+
+        if cmd == "test":
+            sub = args[0].lower() if args else ""
+            if sub == "card":
+                ok, out = await asyncio.to_thread(run_guard, ["test-card"])
+                return None if ok else f"❌ 测试卡片发送失败：{out}"
+            ok, out = await asyncio.to_thread(run_guard, ["test-notify"])
+            return f"{'✅ 测试推送已发送' if ok else '❌ 测试推送失败'}\n```\n{out[:1000]}\n```"
+
+        return f"未知指令：`/{cmd}`\n发送 `/help` 查看全部可用指令。"
+
+    async def handle_card_event(self, req_id: str, body: dict) -> None:
+        chattype = (body.get("chattype") or "").lower()
+        userid = ((body.get("from") or {}).get("userid") or "").strip()
+        cfg = load_config()
+        if not is_admin_single_chat(cfg, chattype, userid):
+            log(f"拒绝未授权卡片点击: chattype={chattype} userid={userid}")
+            return
+
+        ev = (body.get("event") or {}).get("template_card_event") or {}
+        event_key = (ev.get("event_key") or "").strip()
+        task_id = (ev.get("task_id") or "").strip()
+        if not event_key or event_key == "done":
+            return
+
+        is_demo = event_key.startswith("demo_")
+        real_key = event_key[5:] if is_demo else event_key
+        action, _, target = real_key.partition(":")
+
+        if is_demo:
+            result_title = "🧪 [测试] 卡片按钮回调成功"
+            if action == "allow":
+                result_desc = f"演示：已触发加白 {target}（未实际改动配置）"
+            elif action == "unban":
+                result_desc = f"演示：已触发解封 {target}（未实际改动防火墙）"
+            else:
+                result_desc = f"演示：已保持封禁 {target}"
+            btn_text = "测试已确认"
+        else:
+            if action == "allow" and target:
+                ok, out = await asyncio.to_thread(run_guard, ["allow", target, "企业微信卡片一键加白"])
+                result_title = "✅ 已加入白名单并解封" if ok else "❌ 加白失败"
+                result_desc = out[:120]
+                btn_text = "已加白" if ok else "操作失败"
+            elif action == "unban" and target:
+                ok, out = await asyncio.to_thread(run_guard, ["unban", target])
+                result_title = "✅ 已手动解封 IP" if ok else "❌ 解封失败"
+                result_desc = out[:120]
+                btn_text = "已解封" if ok else "操作失败"
+            elif action == "ignore":
+                result_title = "🔒 已确认保持封禁"
+                result_desc = f"节点 {target} 来源 IP 继续保持封禁"
+                btn_text = "保持封禁"
+            else:
+                return
+
+        log(f"卡片交互处理: userid={userid} key={event_key} -> {result_title} ({result_desc})")
+        if req_id and task_id:
+            await self.send_frame(
+                {
+                    "cmd": "aibot_respond_update_msg",
+                    "headers": {"req_id": req_id},
+                    "body": {
+                        "response_type": "update_template_card",
+                        "template_card": {
+                            "card_type": "button_interaction",
+                            "main_title": {
+                                "title": result_title,
+                                "desc": result_desc,
+                            },
+                            "horizontal_content_list": [
+                                {"keyname": "操作人", "value": userid},
+                                {"keyname": "操作时间", "value": fmt_ts(now_ts())},
+                            ],
+                            "button_list": [
+                                {"text": btn_text, "style": 2, "key": "done"}
+                            ],
+                            "task_id": task_id,
+                        },
+                    },
+                },
+                wait_reply=False,
+            )
+
+    async def handle_callback(self, msg: dict) -> None:
+        cmd = msg.get("cmd")
+        req_id = (msg.get("headers") or {}).get("req_id", "")
+        body = msg.get("body") or {}
+
+        if cmd == "aibot_event_callback":
+            etype = (body.get("event") or {}).get("eventtype", "")
+            if etype == "disconnected_event":
+                log("收到 disconnected_event：该机器人被新连接踢下线")
+            elif etype == "template_card_event":
+                await self.handle_card_event(req_id, body)
+            elif etype == "enter_chat" and req_id:
+                chattype = (body.get("chattype") or "single").lower()
+                userid = ((body.get("from") or {}).get("userid") or "").strip()
+                cfg = load_config()
+                if is_admin_single_chat(cfg, chattype, userid):
+                    await self.send_frame(
+                        {
+                            "cmd": "aibot_respond_welcome_msg",
+                            "headers": {"req_id": req_id},
+                            "body": {
+                                "msgtype": "text",
+                                "text": {"content": "ZeroTier Moon Guard 已在线，发送 /help 查看全部运维指令。"},
+                            },
+                        },
+                        wait_reply=False,
+                    )
+            return
+
+        if cmd != "aibot_msg_callback":
+            return
+
+        chattype = (body.get("chattype") or "").lower()
+        userid = ((body.get("from") or {}).get("userid") or "").strip()
+        text_content = ((body.get("text") or {}).get("content") or "").strip()
+        cfg = load_config()
+
+        # 首次无管理员且无绑定会话时，仅允许首个单聊 /bind 自举锁定管理员
+        ab = cfg.get("wecom_aibot", {})
+        has_any_admin = bool(ab.get("admin_users")) or (bool(ab.get("chatid")) and int(ab.get("chat_type", 1)) == 1)
+        if not has_any_admin and chattype == "single" and userid and text_content.strip().lower() == "/bind":
+            reply = await self.dispatch_command(userid, "/bind")
+        elif not is_admin_single_chat(cfg, chattype, userid):
+            log(f"忽略未授权消息: chattype={chattype} userid={userid} text={text_content[:30]}")
+            return
+        else:
+            reply = await self.dispatch_command(userid, text_content)
+
+        if reply and req_id:
+            await self.send_frame(
+                {
+                    "cmd": "aibot_respond_msg",
+                    "headers": {"req_id": req_id},
+                    "body": {
+                        "msgtype": "markdown",
+                        "markdown": {"content": reply},
+                    },
+                },
+                wait_reply=False,
+            )
+
+    async def handle_local_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.read(65536), timeout=5.0)
+            req = json.loads(raw.decode("utf-8"))
+            action = req.get("action")
+            if action == "status":
+                resp = {"ok": True, "connected": self.connected}
+            elif action == "send":
+                res = await self.send_proactive(
+                    {"msgtype": "markdown", "markdown": {"content": req.get("content", "")}},
+                    req.get("chatid", ""),
+                    req.get("chat_type"),
+                )
+                resp = {"ok": res.get("errcode") == 0, "response": res}
+            elif action == "send_card":
+                res = await self.send_proactive(
+                    {"msgtype": "template_card", "template_card": req.get("template_card", {})},
+                    req.get("chatid", ""),
+                    req.get("chat_type"),
+                )
+                resp = {"ok": res.get("errcode") == 0, "response": res}
+            else:
+                resp = {"ok": False, "error": f"unknown action: {action}"}
+        except Exception as e:
+            resp = {"ok": False, "error": str(e)}
+        try:
+            writer.write(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def heartbeat_loop(self, ws, interval: int) -> None:
+        while not self.stop_event.is_set() and self.ws is ws and self.connected:
+            await asyncio.sleep(interval)
+            if not (self.ws is ws and self.connected):
+                break
+            res = await self.send_frame(
+                {"cmd": "ping", "headers": {"req_id": f"ping-{uuid.uuid4().hex}"}},
+                wait_reply=True,
+                timeout=10.0,
+            )
+            if res.get("errcode") != 0:
+                log(f"心跳失败，准备重连: {res}")
+                await ws.close()
+                break
+
+    async def ws_loop(self) -> None:
+        backoff = 3
+        while not self.stop_event.is_set():
+            try:
+                cfg = load_config()
+            except Exception as e:
+                log(f"读取配置失败: {e}")
+                await asyncio.sleep(10)
+                continue
+
+            aibot_cfg = cfg.get("wecom_aibot", {})
+            if not is_configured(aibot_cfg):
+                self.connected = False
+                await asyncio.sleep(10)
+                continue
+
+            ws_url = (aibot_cfg.get("ws_url") or "wss://openws.work.weixin.qq.com").strip()
+            bot_id = aibot_cfg["bot_id"].strip()
+            secret = aibot_cfg["secret"].strip()
+            hb_sec = max(10, int(aibot_cfg.get("heartbeat_sec", 30)))
+
+            hb_task = None
+            try:
+                log(f"正在连接企业微信智能机器人长连接: {ws_url}")
+                async with websockets.connect(
+                    ws_url,
+                    ping_interval=None,
+                    open_timeout=15,
+                    close_timeout=5,
+                ) as ws:
+                    self.ws = ws
+                    sub_req_id = f"sub-{uuid.uuid4().hex}"
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "cmd": "aibot_subscribe",
+                                "headers": {"req_id": sub_req_id},
+                                "body": {"bot_id": bot_id, "secret": secret},
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    first_raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                    first_msg = json.loads(first_raw)
+                    if first_msg.get("errcode") != 0:
+                        log(f"订阅鉴权失败: {first_msg}")
+                        backoff = min(backoff * 2, 60)
+                        await asyncio.sleep(backoff)
+                        continue
+
+                    self.connected = True
+                    backoff = 3
+                    log("长连接订阅成功，已上线")
+                    hb_task = asyncio.create_task(self.heartbeat_loop(ws, hb_sec))
+
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        req_id = (msg.get("headers") or {}).get("req_id")
+                        if "cmd" not in msg and req_id and req_id in self.pending:
+                            fut = self.pending.get(req_id)
+                            if fut and not fut.done():
+                                fut.set_result(msg)
+                            continue
+                        if msg.get("cmd") in ("aibot_msg_callback", "aibot_event_callback"):
+                            asyncio.create_task(self.handle_callback(msg))
+                            if (
+                                msg.get("cmd") == "aibot_event_callback"
+                                and ((msg.get("body") or {}).get("event") or {}).get("eventtype") == "disconnected_event"
+                            ):
+                                backoff = 30
+            except Exception as e:
+                log(f"长连接断开/异常: {e}")
+            finally:
+                self.connected = False
+                self.ws = None
+                if hb_task:
+                    hb_task.cancel()
+                for fut in list(self.pending.values()):
+                    if not fut.done():
+                        fut.set_result({"errcode": -5, "errmsg": "连接已断开"})
+                self.pending.clear()
+
+            if not self.stop_event.is_set():
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+
+    async def run(self) -> None:
+        if os.path.exists(SOCK_PATH):
+            os.unlink(SOCK_PATH)
+        server = await asyncio.start_unix_server(self.handle_local_client, path=SOCK_PATH)
+        os.chmod(SOCK_PATH, 0o600)
+        log(f"守护进程已启动，本地 Socket: {SOCK_PATH}")
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.stop_event.set)
+
+        ws_task = asyncio.create_task(self.ws_loop())
+        await self.stop_event.wait()
+        ws_task.cancel()
+        server.close()
+        await server.wait_closed()
+        if os.path.exists(SOCK_PATH):
+            os.unlink(SOCK_PATH)
+        log("守护进程已退出")
+
+
+if __name__ == "__main__":
+    asyncio.run(WeComAIBotDaemon().run())
