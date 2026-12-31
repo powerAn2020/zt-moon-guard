@@ -65,6 +65,20 @@ zt-moon-guard/
 
 ## 快速安装
 
+### 方式一：GitHub 一键安装（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/powerAn2020/zt-moon-guard/main/scripts/install.sh | sudo bash
+```
+
+若服务器无法直连 GitHub，可通过 `GH_PROXY` 指定镜像加速前缀（可选，也可通过 `ZT_BRANCH` 指定分支，默认 `main`）：
+
+```bash
+curl -fsSL <你的镜像前缀>/https://raw.githubusercontent.com/powerAn2020/zt-moon-guard/main/scripts/install.sh | sudo GH_PROXY="<你的镜像前缀>/" bash
+```
+
+### 方式二：Git 克隆安装
+
 ```bash
 git clone https://github.com/powerAn2020/zt-moon-guard.git
 cd zt-moon-guard

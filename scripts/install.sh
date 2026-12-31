@@ -1,12 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "错误：请使用 root 权限运行此安装脚本（例如：sudo bash scripts/install.sh）" >&2
+  echo "错误：请使用 root 权限运行此安装脚本（例如：sudo bash scripts/install.sh 或 curl -fsSL ... | sudo bash）" >&2
   exit 1
+fi
+
+SCRIPT_SRC="${BASH_SOURCE[0]:-}"
+REPO_ROOT=""
+TMP_DIR=""
+
+if [[ -n "${SCRIPT_SRC}" && -f "${SCRIPT_SRC}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_SRC}")" && pwd)"
+  CANDIDATE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  if [[ -f "${CANDIDATE_ROOT}/bin/zt-moon-guard" ]]; then
+    REPO_ROOT="${CANDIDATE_ROOT}"
+  fi
+fi
+
+if [[ -z "${REPO_ROOT}" ]]; then
+  for cmd in curl tar; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+      echo "错误：缺少必要依赖命令 '${cmd}'，请先安装后再执行。" >&2
+      exit 1
+    fi
+  done
+
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TMP_DIR}"' EXIT
+
+  ZT_BRANCH="${ZT_BRANCH:-main}"
+  GH_PROXY="${GH_PROXY:-}"
+  if [[ -n "${GH_PROXY}" && "${GH_PROXY}" != */ ]]; then
+    GH_PROXY="${GH_PROXY}/"
+  fi
+
+  ARCHIVE_URL="${GH_PROXY}https://github.com/powerAn2020/zt-moon-guard/archive/refs/heads/${ZT_BRANCH}.tar.gz"
+  echo "正在从 GitHub 下载 zt-moon-guard (${ZT_BRANCH})..."
+  curl -fsSL "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"
+  tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}"
+
+  REPO_ROOT="$(find "${TMP_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [[ -z "${REPO_ROOT}" || ! -f "${REPO_ROOT}/bin/zt-moon-guard" ]]; then
+    echo "错误：下载的归档包结构异常，未找到 bin/zt-moon-guard。" >&2
+    exit 1
+  fi
 fi
 
 for cmd in nft zerotier-cli python3 systemctl; do
