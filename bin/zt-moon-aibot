@@ -40,7 +40,7 @@ HELP_MD = """**📖 ZeroTier Moon Guard 指令手册**
 
 **4. HTTP API 管理**
 - `/api` — 打开 HTTP API 专属管理菜单（启停、地址、证书与密钥）
-- `/api panel` — 弹出 API 交互控制卡片（按钮一键启用/停用/重载证书）"""
+- `/api panel` — 弹出 API 交互控制卡片（下拉选择启用/停用/重载证书/刷新状态）"""
 
 API_HELP_MD = """**🌐 HTTP API 专属管理菜单**
 > 权限：仅限单聊管理员；启停会持久化修改配置与开机自启（不动 UFW）
@@ -50,7 +50,7 @@ API_HELP_MD = """**🌐 HTTP API 专属管理菜单**
 - `/api on` — 持久化启用 API 服务并开启开机自启
 - `/api off` — 持久化停用 API 服务并关闭开机自启
 - `/api reload` — 热重载 TLS 证书与配置（`SIGHUP`）
-- `/api rotate` — 轮换 128 位 HMAC 密钥并自动热重载（密钥将单独发一条纯文本消息方便一键复制）
+- `/api rotate` — 轮换 128 位 HMAC 密钥并自动热重载（代码块一键复制，请及时删除聊天记录）
 - `/api panel` — 弹出 API 交互控制卡片（下拉选择启用/停用/重载证书/刷新状态）"""
 
 
@@ -341,24 +341,11 @@ class WeComAIBotDaemon:
                 if not secret:
                     return "❌ 轮换结果缺少密钥字段"
                 log(f"管理员 {userid} 通过机器人轮换了 HTTP API 密钥")
-                res = await self.send_proactive(
-                    {"msgtype": "markdown", "markdown": {"content": secret}},
-                    chatid=userid,
-                    chat_type=1,
-                )
-                if res.get("errcode") == 0:
-                    return (
-                        f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
-                        f"- 服务状态：{reload_msg}\n"
-                        f"- ⬆️ **上一条单独消息**即为新密钥，长按/右键「复制」即可直接获取完整密钥。\n"
-                        f"> ⚠️ 保存完成后请及时删除上一条密钥消息，避免密钥长期留在聊天记录中。"
-                    )
-                log(f"单独发送 API 密钥失败，降级为纯净代码块: {res}")
                 return (
                     f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
-                    f"- 服务状态：{reload_msg}\n"
                     f"```\n{secret}\n```\n"
-                    f"> ⚠️ 保存完成后请及时删除本条聊天消息。"
+                    f"- 服务状态：{reload_msg}\n"
+                    f"> ⚠️ 请妥善保存后及时删除本条聊天消息，避免密钥长期留在聊天记录中。"
                 )
             if sub == "panel":
                 ok, out = await asyncio.to_thread(run_guard, ["api", "info-json"])

@@ -217,7 +217,7 @@ sudo systemctl enable --now zt-moon-guard.timer zt-moon-aibot.service
 | **API** | `/api` / `/api help` | 打开 HTTP API 专属管理菜单 |
 | **API** | `/api status` / `/api url` | 查看 API 状态、公网地址、TLS 证书与 Fail2ban 统计；`/api url` 输出纯净地址 |
 | **API** | `/api on` / `/api off` / `/api reload` | 持久化启用/停用 API（联动 `systemd` 自启）或热重载 TLS 证书 |
-| **API** | `/api rotate` | 轮换 128 位 HMAC 密钥并自动热重载（单独发送纯文本密钥消息方便一键复制） |
+| **API** | `/api rotate` | 轮换 128 位 HMAC 密钥并自动热重载（纯净代码块一键复制，请及时删除聊天记录） |
 | **API** | `/api panel` | 弹出 API 交互控制卡片（下拉选择启用/停用/重载证书/刷新状态） |
 
 ### 陌生节点告警交互卡片
