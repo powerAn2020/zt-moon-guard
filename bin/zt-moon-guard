@@ -173,12 +173,12 @@ def send_wecom_aibot(cfg, content: str, template_card: dict | None = None) -> tu
 def build_unknown_node_card(host: str, port: int, node_id: str, version: str, latency, ips: list[str], action_summary: str, is_demo: bool = False) -> dict:
     ip_str = ", ".join(ips[:3]) + (f" 等{len(ips)}个" if len(ips) > 3 else "")
     prefix = "demo_" if is_demo else ""
-    buttons = [
-        {"text": "加白并解封", "style": 1, "key": f"{prefix}allow:{node_id}"},
+    options = [
+        {"id": f"{prefix}allow:{node_id}", "text": "加入白名单并解封 IP"},
     ]
     if len(ips) == 1:
-        buttons.append({"text": "仅解封IP", "style": 2, "key": f"{prefix}unban:{ips[0]}"})
-    buttons.append({"text": "保持封禁", "style": 2, "key": f"{prefix}ignore:{node_id}"})
+        options.append({"id": f"{prefix}unban:{ips[0]}", "text": "仅临时解封来源 IP"})
+    options.append({"id": f"{prefix}ignore:{node_id}", "text": "保持封禁（不解封）"})
 
     return {
         "card_type": "button_interaction",
@@ -191,7 +191,15 @@ def build_unknown_node_card(host: str, port: int, node_id: str, version: str, la
             {"keyname": "来源 IP", "value": (ip_str or "-")[:64]},
             {"keyname": "当前处置", "value": action_summary[:64]},
         ],
-        "button_list": buttons,
+        "button_selection": {
+            "question_key": "node_action",
+            "title": "处置操作",
+            "option_list": options,
+            "selected_id": f"{prefix}ignore:{node_id}",
+        },
+        "button_list": [
+            {"text": "确认处置", "style": 1, "key": f"{prefix}node_exec"},
+        ],
         "task_id": f"{prefix}moon_node_{node_id}_{now_ts()}",
     }
 
@@ -873,6 +881,9 @@ def do_api(cfg, args: list[str]):
             reloaded = ok
             reload_msg = "已热重载 zt-moon-api.service" if ok else f"热重载失败: {err}"
         log(f"已轮换 HTTP API HMAC 密钥 (128 hex chars / 512-bit, reloaded={reloaded})")
+        if "--json" in args[1:]:
+            print(json.dumps({"secret": new_secret, "reloaded": reloaded, "reload_msg": reload_msg}, ensure_ascii=False))
+            return
         print(f"已生成并保存新的 128 位 HMAC 密钥：\n{new_secret}\n")
         print(f"服务状态：{reload_msg}")
         return

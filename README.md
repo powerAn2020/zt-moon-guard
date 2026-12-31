@@ -217,12 +217,12 @@ sudo systemctl enable --now zt-moon-guard.timer zt-moon-aibot.service
 | **API** | `/api` / `/api help` | 打开 HTTP API 专属管理菜单 |
 | **API** | `/api status` / `/api url` | 查看 API 状态、公网地址、TLS 证书与 Fail2ban 统计；`/api url` 输出纯净地址 |
 | **API** | `/api on` / `/api off` / `/api reload` | 持久化启用/停用 API（联动 `systemd` 自启）或热重载 TLS 证书 |
-| **API** | `/api rotate` | 轮换 128 位 HMAC 密钥并自动热重载服务（注意及时删除聊天记录） |
-| **API** | `/api panel` | 弹出带 **[启用/停用]** 与 **[重载证书]** 按钮的交互控制卡片 |
+| **API** | `/api rotate` | 轮换 128 位 HMAC 密钥并自动热重载（单独发送纯文本密钥消息方便一键复制） |
+| **API** | `/api panel` | 弹出 API 交互控制卡片（下拉选择启用/停用/重载证书/刷新状态） |
 
 ### 陌生节点告警交互卡片
 
-检测到陌生节点接入时，机器人会推送包含以下按钮的 `button_interaction` 卡片，点击后 5 秒内实时更新卡片处置结果：
+检测到陌生节点接入时，机器人会推送包含下拉选择器与单个全宽确认按钮的 `button_interaction` 卡片，避免窄屏按钮文案被截断；选择后点击 **[确认处置]**，5 秒内实时更新卡片处置结果：
 
 - **加白并解封**：将该 Node ID 写入 `allowed_nodes` 并立即从 `nftables` 解封对应 IP；
 - **仅解封IP**：仅当该节点只关联单个公网 IP 时显示，临时放行但不加白；

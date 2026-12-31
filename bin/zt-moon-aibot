@@ -50,8 +50,27 @@ API_HELP_MD = """**🌐 HTTP API 专属管理菜单**
 - `/api on` — 持久化启用 API 服务并开启开机自启
 - `/api off` — 持久化停用 API 服务并关闭开机自启
 - `/api reload` — 热重载 TLS 证书与配置（`SIGHUP`）
-- `/api rotate` — 轮换 128 位 HMAC 密钥并自动热重载（请及时删除聊天记录）
-- `/api panel` — 弹出带 **[启用/停用]** 与 **[重载证书]** 按钮的交互控制卡片"""
+- `/api rotate` — 轮换 128 位 HMAC 密钥并自动热重载（密钥将单独发一条纯文本消息方便一键复制）
+- `/api panel` — 弹出 API 交互控制卡片（下拉选择启用/停用/重载证书/刷新状态）"""
+
+
+def extract_selected_option(ev: dict, question_key: str) -> str:
+    selected_items = ev.get("selected_items") or {}
+    items = selected_items.get("selected_item") or []
+    if isinstance(items, dict):
+        items = [items]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if (item.get("question_key") or "").strip() != question_key:
+            continue
+        opt_ids = (item.get("option_ids") or {}).get("option_id") or []
+        if isinstance(opt_ids, str):
+            opt_ids = [opt_ids]
+        for oid in opt_ids:
+            if isinstance(oid, str) and oid.strip():
+                return oid.strip()
+    return ""
 
 
 def build_api_panel_card(info: dict, notice: str = "", task_id: str = "") -> dict:
@@ -67,14 +86,18 @@ def build_api_panel_card(info: dict, notice: str = "", task_id: str = "") -> dic
     title = "🟢 HTTP API 运行中" if active else "🔴 HTTP API 已停用"
     desc = notice[:60] if notice else f"监听 {info.get('listen', '-')} | 自启 {info.get('service_enabled', '-')}"
     if active:
-        buttons = [
-            {"text": "停用 API", "style": 3, "key": "api_off"},
-            {"text": "重载证书", "style": 2, "key": "api_reload"},
+        options = [
+            {"id": "api_reload", "text": "热重载 TLS 证书与配置"},
+            {"id": "api_off", "text": "停用 HTTP API 服务"},
+            {"id": "api_refresh", "text": "刷新当前状态"},
         ]
+        selected_id = "api_reload"
     else:
-        buttons = [
-            {"text": "启用 API", "style": 1, "key": "api_on"},
+        options = [
+            {"id": "api_on", "text": "启用 HTTP API 服务"},
+            {"id": "api_refresh", "text": "刷新当前状态"},
         ]
+        selected_id = "api_on"
     return {
         "card_type": "button_interaction",
         "main_title": {"title": title, "desc": desc},
@@ -83,7 +106,15 @@ def build_api_panel_card(info: dict, notice: str = "", task_id: str = "") -> dic
             {"keyname": "证书到期", "value": cert_exp},
             {"keyname": "Fail2ban", "value": f2b_text},
         ],
-        "button_list": buttons,
+        "button_selection": {
+            "question_key": "api_action",
+            "title": "运维操作",
+            "option_list": options,
+            "selected_id": selected_id,
+        },
+        "button_list": [
+            {"text": "执行所选操作", "style": 1, "key": "api_panel_exec"},
+        ],
         "task_id": task_id or f"api_panel_{now_ts()}",
     }
 
@@ -298,14 +329,36 @@ class WeComAIBotDaemon:
                 ok, out = await asyncio.to_thread(run_guard, ["api", sub])
                 return f"{'✅' if ok else '❌'} {out}"
             if sub == "rotate":
-                ok, out = await asyncio.to_thread(run_guard, ["api", "rotate"])
+                ok, out = await asyncio.to_thread(run_guard, ["api", "rotate", "--json"])
                 if not ok:
                     return f"❌ 轮换密钥失败：{out}"
+                try:
+                    data = json.loads(out)
+                    secret = str(data.get("secret") or "").strip()
+                    reload_msg = str(data.get("reload_msg") or "已完成")
+                except json.JSONDecodeError:
+                    return f"❌ 轮换结果解析失败：{out[:200]}"
+                if not secret:
+                    return "❌ 轮换结果缺少密钥字段"
                 log(f"管理员 {userid} 通过机器人轮换了 HTTP API 密钥")
+                res = await self.send_proactive(
+                    {"msgtype": "markdown", "markdown": {"content": secret}},
+                    chatid=userid,
+                    chat_type=1,
+                )
+                if res.get("errcode") == 0:
+                    return (
+                        f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
+                        f"- 服务状态：{reload_msg}\n"
+                        f"- ⬆️ **上一条单独消息**即为新密钥，长按/右键「复制」即可直接获取完整密钥。\n"
+                        f"> ⚠️ 保存完成后请及时删除上一条密钥消息，避免密钥长期留在聊天记录中。"
+                    )
+                log(f"单独发送 API 密钥失败，降级为纯净代码块: {res}")
                 return (
                     f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
-                    f"```\n{out[:1200]}\n```\n"
-                    f"> ⚠️ 请妥善保存后及时删除本条聊天消息，避免密钥长期留在聊天记录中。"
+                    f"- 服务状态：{reload_msg}\n"
+                    f"```\n{secret}\n```\n"
+                    f"> ⚠️ 保存完成后请及时删除本条聊天消息。"
                 )
             if sub == "panel":
                 ok, out = await asyncio.to_thread(run_guard, ["api", "info-json"])
@@ -352,15 +405,44 @@ class WeComAIBotDaemon:
         if not event_key or event_key == "done":
             return
 
-        if event_key in ("api_on", "api_off", "api_reload"):
+        if event_key == "api_panel_exec":
+            selected = extract_selected_option(ev, "api_action")
+            if selected not in ("api_on", "api_off", "api_reload", "api_refresh"):
+                _, info_raw = await asyncio.to_thread(run_guard, ["api", "info-json"])
+                try:
+                    info = json.loads(info_raw)
+                except Exception:
+                    info = {"service_active": False, "base_url": "-"}
+                if req_id and task_id:
+                    await self.send_frame(
+                        {
+                            "cmd": "aibot_respond_update_msg",
+                            "headers": {"req_id": req_id},
+                            "body": {
+                                "response_type": "update_template_card",
+                                "template_card": build_api_panel_card(
+                                    info, notice="⚠️ 请先在下拉菜单中选择操作", task_id=task_id
+                                ),
+                            },
+                        },
+                        wait_reply=False,
+                    )
+                return
+            event_key = selected
+
+        if event_key in ("api_on", "api_off", "api_reload", "api_refresh"):
             sub = event_key.split("_", 1)[1]
-            ok, out = await asyncio.to_thread(run_guard, ["api", sub])
+            if sub == "refresh":
+                ok = True
+                label = "刷新状态"
+            else:
+                ok, _ = await asyncio.to_thread(run_guard, ["api", sub])
+                label = {"on": "启用", "off": "停用", "reload": "重载证书"}[sub]
             _, info_raw = await asyncio.to_thread(run_guard, ["api", "info-json"])
             try:
                 info = json.loads(info_raw)
             except Exception:
                 info = {"service_active": sub == "on", "base_url": "-"}
-            label = {"on": "启用", "off": "停用", "reload": "重载证书"}[sub]
             notice = f"{'✅' if ok else '❌'} {userid} 已{label} ({fmt_ts(now_ts())})"
             log(f"API 卡片按钮操作: userid={userid} action={event_key} ok={ok}")
             if req_id and task_id:
@@ -376,6 +458,12 @@ class WeComAIBotDaemon:
                     wait_reply=False,
                 )
             return
+
+        if event_key in ("node_exec", "demo_node_exec"):
+            selected = extract_selected_option(ev, "node_action")
+            if not selected:
+                return
+            event_key = selected
 
         is_demo = event_key.startswith("demo_")
         real_key = event_key[5:] if is_demo else event_key
