@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -512,10 +513,17 @@ def do_status(cfg, state):
         ab_desc = "未配置 (填写 wecom_aibot.bot_id 与 secret)"
 
     tr_cfg = cfg.get("traffic", {})
+    api_cfg = cfg.get("http_api", {})
+    api_enabled = bool(api_cfg.get("enabled", False))
+    if api_enabled:
+        api_desc = f"开启 ({api_cfg.get('host', '0.0.0.0')}:{api_cfg.get('port', 8443)} HTTPS)"
+    else:
+        api_desc = "关闭"
     print(f"=== ZeroTier Moon Guard 状态 ({fmt_ts(now)}) ===")
     print(f"防火墙后端: nftables (table inet {NFT_TABLE}) | 监控端口: {port}/udp")
     print(f"自动封禁: {'开启' if cfg.get('ban', {}).get('enabled', True) else '关闭'} ({cfg.get('ban', {}).get('duration_hours', 24)}h)")
     print(f"流量阈值: 速率 ≥ {tr_cfg.get('rate_mb_per_sec_threshold', 5.0)} MB/s 或 1小时 ≥ {tr_cfg.get('hourly_mb_threshold', 1024)} MB")
+    print(f"HTTP API (HTTPS): {api_desc}")
     print(f"通知通道 1 [wecom_bot Webhook]: {'已配置' if get_wecom_url(cfg) else '未配置'}")
     print(f"通知通道 2 [wecom_aibot 长连接]: {ab_desc}")
     print(f"累计计数(自建表): 入站 {in_b/1048576:.2f} MB / 出站 {out_b/1048576:.2f} MB")
@@ -555,6 +563,131 @@ def do_status(cfg, state):
             print(f"  {ip}  node={meta.get('node_id')}  剩余 {rem//3600}h{(rem%3600)//60}m (到期 {fmt_ts(int(meta.get('expires_at', 0)))})")
 
 
+def build_status_json(cfg, state) -> dict:
+    now = now_ts()
+    port = int(cfg.get("moon_port", 9993))
+    ensure_nft(port)
+    info, peers = get_zt_data()
+    zt_clock = int(info.get("clock", now * 1000))
+    allowed = {k.lower(): v for k, v in cfg.get("allowed_nodes", {}).items()}
+    in_b, out_b = nft_read_counters()
+    samples = [s for s in state["traffic"].get("samples", []) if s["ts"] >= now - 3600]
+    hourly_bytes = sum(s["in"] + s["out"] for s in samples)
+    hourly_mb = hourly_bytes / (1024 * 1024)
+    last_rate = (
+        ((samples[-1]["in"] + samples[-1]["out"]) / max(samples[-1]["dt"], 1)) / 1048576
+        if samples
+        else 0.0
+    )
+
+    ab_cfg = cfg.get("wecom_aibot", {})
+    if is_aibot_configured(cfg):
+        rpc = aibot_rpc({"action": "status"}, timeout=3.0)
+        ws_connected = bool(rpc.get("connected"))
+        aibot_info = {
+            "configured": True,
+            "connected": ws_connected,
+            "chatid": (ab_cfg.get("chatid") or "").strip(),
+            "chat_type": int(ab_cfg.get("chat_type", 1)),
+            "admin_users": list(ab_cfg.get("admin_users") or []),
+        }
+    else:
+        aibot_info = {"configured": False, "connected": False}
+
+    api_cfg = cfg.get("http_api", {})
+    api_secret = (api_cfg.get("secret") or "").strip()
+    api_info = {
+        "enabled": bool(api_cfg.get("enabled", False)),
+        "host": api_cfg.get("host", "0.0.0.0"),
+        "port": int(api_cfg.get("port", 8443)),
+        "secret_configured": bool(api_secret and not api_secret.startswith("REPLACE_WITH_")),
+    }
+
+    online_peers = []
+    online_addrs = set()
+    for p in peers:
+        addr = (p.get("address") or "").lower()
+        role = p.get("role", "")
+        paths = p.get("paths") or []
+        active_paths = sorted({path.get("address", "") for path in paths if path.get("active")})
+        if paths:
+            online_addrs.add(addr)
+        latest_rx = max((int(path.get("lastReceive") or 0) for path in paths), default=0)
+        last_rx_ago_sec = int((zt_clock - latest_rx) // 1000) if latest_rx else None
+        online_peers.append({
+            "address": addr,
+            "role": role,
+            "allowed": (role != "LEAF") or (addr in allowed),
+            "note": allowed.get(addr, ""),
+            "latency_ms": p.get("latency", -1),
+            "version": p.get("version", "-"),
+            "last_rx_ago_sec": last_rx_ago_sec,
+            "paths": active_paths,
+        })
+
+    whitelist = [
+        {"node_id": nid, "note": note, "online": nid in online_addrs}
+        for nid, note in allowed.items()
+    ]
+
+    banned_ips = []
+    for ip, meta in state.get("banned_ips", {}).items():
+        expires_at = int(meta.get("expires_at", 0))
+        banned_ips.append({
+            "ip": ip,
+            "node_id": meta.get("node_id", ""),
+            "banned_at": int(meta.get("banned_at", 0)),
+            "expires_at": expires_at,
+            "remaining_sec": max(0, expires_at - now),
+        })
+
+    tr_cfg = cfg.get("traffic", {})
+    ban_cfg = cfg.get("ban", {})
+    return {
+        "timestamp": now,
+        "time_str": fmt_ts(now),
+        "hostname": socket.gethostname(),
+        "nft_table": f"inet {NFT_TABLE}",
+        "moon_port": port,
+        "ban": {
+            "enabled": bool(ban_cfg.get("enabled", True)),
+            "duration_hours": float(ban_cfg.get("duration_hours", 24)),
+            "active_peer_window_sec": int(ban_cfg.get("active_peer_window_sec", 300)),
+        },
+        "traffic_policy": {
+            "rate_mb_per_sec_threshold": float(tr_cfg.get("rate_mb_per_sec_threshold", 5.0)),
+            "hourly_mb_threshold": float(tr_cfg.get("hourly_mb_threshold", 1024)),
+        },
+        "traffic_stats": {
+            "total_in_bytes": in_b,
+            "total_out_bytes": out_b,
+            "total_in_mb": round(in_b / 1048576, 3),
+            "total_out_mb": round(out_b / 1048576, 3),
+            "last_rate_mb_per_sec": round(last_rate, 4),
+            "hourly_mb": round(hourly_mb, 3),
+        },
+        "channels": {
+            "wecom_bot": {"configured": bool(get_wecom_url(cfg))},
+            "wecom_aibot": aibot_info,
+        },
+        "http_api": api_info,
+        "online_peers": online_peers,
+        "whitelist": whitelist,
+        "banned_ips": banned_ips,
+    }
+
+
+def do_api_rotate_key(cfg):
+    new_secret = secrets.token_hex(64)
+    api_cfg = cfg.setdefault("http_api", {})
+    api_cfg["secret"] = new_secret
+    save_json(CONFIG_PATH, cfg, mode=0o600)
+    log("已轮换 HTTP API HMAC 密钥 (128 hex chars / 512-bit)")
+    print(f"已生成并保存新的 128 位 HMAC 密钥：\n{new_secret}\n")
+    print("请执行以下命令使服务热加载新密钥：")
+    print("  systemctl reload-or-restart zt-moon-api.service")
+
+
 def do_banned(state):
     now = now_ts()
     banned = state.get("banned_ips", {})
@@ -579,7 +712,7 @@ def do_log(n: int):
         print(line.rstrip("\n"))
 
 
-def do_ban_toggle(cfg, arg: str | None):
+def do_ban_toggle(cfg, arg: str | None, duration_arg: str | None = None):
     ban_cfg = cfg.setdefault("ban", {})
     if arg is None:
         st = "开启" if ban_cfg.get("enabled", True) else "关闭"
@@ -591,12 +724,21 @@ def do_ban_toggle(cfg, arg: str | None):
     elif val in ("off", "false", "0", "disable"):
         ban_cfg["enabled"] = False
     else:
-        print("参数错误，用法: zt-moon-guard ban [on|off]", file=sys.stderr)
+        print("参数错误，用法: zt-moon-guard ban [on|off] [duration_hours]", file=sys.stderr)
         sys.exit(1)
+    if duration_arg is not None:
+        try:
+            dur = float(duration_arg)
+            if dur <= 0:
+                raise ValueError("封禁时长必须大于 0")
+            ban_cfg["duration_hours"] = dur
+        except ValueError as e:
+            print(f"参数无效: {e}", file=sys.stderr)
+            sys.exit(1)
     save_json(CONFIG_PATH, cfg, mode=0o600)
     st = "开启" if ban_cfg["enabled"] else "关闭"
-    log(f"自动封禁开关已修改为: {st}")
-    print(f"已将自动封禁设为：{st}")
+    log(f"自动封禁策略已修改为: {st} ({ban_cfg.get('duration_hours', 24)}h)")
+    print(f"已将自动封禁设为：{st}（封禁时长 {ban_cfg.get('duration_hours', 24)}h）")
 
 
 def do_threshold(cfg, args: list[str]):
@@ -674,7 +816,7 @@ def do_unban(state, target: str):
         print(f"已解封 {target}" if (removed_nft or removed_st) else f"未在封禁列表中找到 {target}")
 
 
-USAGE = "用法: zt-moon-guard {check|status|list|banned|log [N]|allow <node_id> [备注]|revoke <node_id>|unban <ip|all>|ban [on|off]|threshold [速率] [小时MB]|test-notify|test-card}"
+USAGE = "用法: zt-moon-guard {check|status|status-json|list|banned|log [N]|allow <node_id> [备注]|revoke <node_id>|unban <ip|all>|ban [on|off] [小时]|threshold [速率] [小时MB]|api-rotate-key|test-notify|test-card}"
 
 
 def main():
@@ -692,6 +834,10 @@ def main():
             do_check(cfg, state)
         elif cmd == "status":
             do_status(cfg, state)
+        elif cmd == "status-json":
+            print(json.dumps(build_status_json(cfg, state), ensure_ascii=False, indent=2))
+        elif cmd == "api-rotate-key":
+            do_api_rotate_key(cfg)
         elif cmd in ("list", "whitelist"):
             allowed = cfg.get("allowed_nodes", {})
             print(f"=== 白名单节点 (共 {len(allowed)} 个，来源: {CONFIG_PATH}) ===")
@@ -703,7 +849,11 @@ def main():
             n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 15
             do_log(n)
         elif cmd == "ban":
-            do_ban_toggle(cfg, sys.argv[2] if len(sys.argv) >= 3 else None)
+            do_ban_toggle(
+                cfg,
+                sys.argv[2] if len(sys.argv) >= 3 else None,
+                sys.argv[3] if len(sys.argv) >= 4 else None,
+            )
         elif cmd == "threshold":
             do_threshold(cfg, sys.argv[2:])
         elif cmd == "allow" and len(sys.argv) >= 3:

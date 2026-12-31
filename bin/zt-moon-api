@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""ZeroTier Moon Guard HTTPS REST API server (stdlib-only).
+
+Security features:
+- Built-in TLS 1.2+ with SIGHUP hot-reload (acme.sh friendly).
+- Single 128-hex-char (512-bit) HMAC-SHA256 secret stored in config.json (0600).
+- Mandatory timestamp (+/-60s default) + Nonce replay protection on EVERY path.
+- Zero-fingerprint auth: unknown paths and unauthenticated requests return bare 401.
+- Dedicated AUTH_FAIL audit log for fail2ban nftables blocking.
+- Per-IP sliding-window rate limiter as an in-process safeguard.
+"""
+
+import collections
+import fcntl
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CONFIG_PATH = "/etc/zt-moon-monitor/config.json"
+STATE_PATH = "/var/lib/zt-moon-monitor/state.json"
+LOCK_PATH = "/var/lib/zt-moon-monitor/guard.lock"
+LOG_PATH = "/var/log/zt-moon-monitor.log"
+DEFAULT_AUTH_LOG = "/var/log/zt-moon-api-auth.log"
+GUARD_BIN = "/usr/local/bin/zt-moon-guard"
+MAX_BODY_BYTES = 64 * 1024
+MAX_LOG_BYTES = 5 * 1024 * 1024
+NONCE_RE = re.compile(r"^[A-Za-z0-9_.-]{16,128}$")
+NODE_ID_RE = re.compile(r"^[0-9a-fA-F]{10}$")
+
+
+def now_ts() -> int:
+    return int(time.time())
+
+
+def fmt_ts(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def append_log(path: str, line: str) -> None:
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > MAX_LOG_BYTES:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line.rstrip("\n") + "\n")
+    except OSError:
+        pass
+
+
+def log_sys(msg: str) -> None:
+    append_log(LOG_PATH, f"[{fmt_ts(now_ts())}] [api] {msg}")
+
+
+def load_json(path: str, default):
+    if not os.path.exists(path):
+        return default
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path: str, data, mode: int = 0o600) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def run_guard(args: list[str], timeout: int = 20) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            [GUARD_BIN] + args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        return res.returncode == 0, out
+    except Exception as e:
+        return False, str(e)
+
+
+class RuntimeState:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cfg = {}
+        self._cfg_mtime = 0.0
+        self._nonces: dict[str, int] = {}
+        self._rate_buckets: dict[str, collections.deque] = {}
+        self.reload_config(force=True)
+
+    def reload_config(self, force: bool = False) -> dict:
+        with self._lock:
+            try:
+                mtime = os.path.getmtime(CONFIG_PATH)
+            except OSError:
+                return self._cfg
+            if force or mtime != self._cfg_mtime:
+                self._cfg = load_json(CONFIG_PATH, {})
+                self._cfg_mtime = mtime
+            return self._cfg
+
+    def api_cfg(self) -> dict:
+        return self.reload_config().get("http_api", {})
+
+    def log_auth_fail(self, ip: str, reason: str, method: str, path: str) -> None:
+        auth_log = (self.api_cfg().get("auth_log_path") or DEFAULT_AUTH_LOG).strip()
+        safe_path = re.sub(r"[\r\n\t ]+", "_", path)[:160]
+        safe_method = re.sub(r"[^A-Z]+", "", method.upper())[:16] or "UNKNOWN"
+        append_log(
+            auth_log,
+            f"{fmt_ts(now_ts())} AUTH_FAIL ip={ip} reason={reason} method={safe_method} path={safe_path}",
+        )
+
+    def check_rate_limit(self, ip: str, limit_per_min: int) -> bool:
+        if limit_per_min <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            dq = self._rate_buckets.setdefault(ip, collections.deque())
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= limit_per_min:
+                return False
+            dq.append(now)
+            # Opportunistic cleanup to keep memory bounded.
+            if len(self._rate_buckets) > 2048:
+                stale = [k for k, v in self._rate_buckets.items() if not v or v[-1] < cutoff]
+                for k in stale:
+                    self._rate_buckets.pop(k, None)
+            return True
+
+    def check_and_store_nonce(self, nonce: str, ttl_sec: int) -> bool:
+        now = now_ts()
+        with self._lock:
+            # Prune expired nonces when cache grows.
+            if len(self._nonces) > 4096:
+                expired = [k for k, exp in self._nonces.items() if exp <= now]
+                for k in expired:
+                    self._nonces.pop(k, None)
+            exp = self._nonces.get(nonce)
+            if exp is not None and exp > now:
+                return False
+            self._nonces[nonce] = now + ttl_sec
+            return True
+
+
+def build_ssl_context(cert_path: str, key_path: str) -> ssl.SSLContext:
+    if not os.path.exists(cert_path) or not os.path.exists(key_path):
+        raise FileNotFoundError(f"TLS 证书或私钥不存在: cert={cert_path}, key={key_path}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.options |= ssl.OP_NO_COMPRESSION
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return ctx
+
+
+class ReloadableTLSServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, runtime: RuntimeState, cert_path: str, key_path: str):
+        self.runtime = runtime
+        self.cert_path = cert_path
+        self.key_path = key_path
+        self._ssl_lock = threading.RLock()
+        self._ssl_context = build_ssl_context(cert_path, key_path)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def reload_tls(self) -> tuple[bool, str]:
+        cfg = self.runtime.reload_config(force=True)
+        api_cfg = cfg.get("http_api", {})
+        cert_path = (api_cfg.get("tls_cert") or self.cert_path).strip()
+        key_path = (api_cfg.get("tls_key") or self.key_path).strip()
+        try:
+            new_ctx = build_ssl_context(cert_path, key_path)
+        except Exception as e:
+            return False, str(e)
+        with self._ssl_lock:
+            self.cert_path = cert_path
+            self.key_path = key_path
+            self._ssl_context = new_ctx
+        return True, f"已热重载 TLS 证书 ({cert_path}) 与配置"
+
+    def get_request(self):
+        newsock, fromaddr = self.socket.accept()
+        newsock.settimeout(15)
+        try:
+            with self._ssl_lock:
+                ctx = self._ssl_context
+            ssl_sock = ctx.wrap_socket(newsock, server_side=True)
+            ssl_sock.settimeout(15)
+            return ssl_sock, fromaddr
+        except Exception:
+            newsock.close()
+            raise
+
+
+class GuardAPIHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = ""
+    sys_version = ""
+
+    def log_message(self, format, *args):
+        # Suppress default stderr access logging; auth failures go to dedicated audit log.
+        return
+
+    def send_version_header(self):
+        return
+
+    def _send_json(self, status_code: int, payload: dict) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == "server":
+            return
+        super().send_header(keyword, value)
+
+    def _client_ip(self, api_cfg: dict) -> str:
+        peer_ip = self.client_address[0] if self.client_address else "unknown"
+        if peer_ip.startswith("::ffff:"):
+            peer_ip = peer_ip[7:]
+        trusted = {str(x).strip() for x in (api_cfg.get("trusted_proxies") or []) if str(x).strip()}
+        if trusted and peer_ip in trusted:
+            real_ip = (self.headers.get("X-Real-IP") or "").strip()
+            if real_ip:
+                try:
+                    return str(ipaddress.ip_address(real_ip))
+                except ValueError:
+                    pass
+            fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if fwd:
+                try:
+                    return str(ipaddress.ip_address(fwd))
+                except ValueError:
+                    pass
+        return peer_ip
+
+    def _unauthorized(self, ip: str, reason: str) -> None:
+        self.server.runtime.log_auth_fail(ip, reason, self.command, self.path)
+        self._send_json(401, {"error": "unauthorized"})
+
+    def _read_body(self) -> tuple[bytes | None, int | None]:
+        cl_raw = self.headers.get("Content-Length")
+        if not cl_raw:
+            return b"", None
+        try:
+            length = int(cl_raw)
+        except ValueError:
+            return None, 400
+        if length < 0:
+            return None, 400
+        if length > MAX_BODY_BYTES:
+            return None, 413
+        if length == 0:
+            return b"", None
+        body = self.rfile.read(length)
+        if len(body) != length:
+            return None, 400
+        return body, None
+
+    def _verify_auth(self, body: bytes, api_cfg: dict, ip: str) -> bool:
+        secret = (api_cfg.get("secret") or "").strip()
+        if not secret or secret.startswith("REPLACE_WITH_"):
+            self._unauthorized(ip, "secret_not_configured")
+            return False
+
+        ts_hdr = (self.headers.get("X-ZT-Timestamp") or "").strip()
+        nonce = (self.headers.get("X-ZT-Nonce") or "").strip()
+        sig = (self.headers.get("X-ZT-Signature") or "").strip().lower()
+
+        if not ts_hdr or not nonce or not sig:
+            self._unauthorized(ip, "missing_auth_headers")
+            return False
+
+        try:
+            ts = int(ts_hdr)
+        except ValueError:
+            self._unauthorized(ip, "invalid_timestamp")
+            return False
+
+        window = max(10, int(api_cfg.get("timestamp_window_sec", 60)))
+        if abs(now_ts() - ts) > window:
+            self._unauthorized(ip, "timestamp_expired")
+            return False
+
+        if not NONCE_RE.match(nonce):
+            self._unauthorized(ip, "invalid_nonce")
+            return False
+
+        body_hash = hashlib.sha256(body).hexdigest()
+        canonical = f"{self.command.upper()}\n{self.path}\n{ts_hdr}\n{nonce}\n{body_hash}"
+        expected = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        if not hmac.compare_digest(expected, sig):
+            self._unauthorized(ip, "bad_signature")
+            return False
+
+        nonce_ttl = max(120, window * 2)
+        if not self.server.runtime.check_and_store_nonce(nonce, nonce_ttl):
+            self._unauthorized(ip, "replayed_nonce")
+            return False
+
+        return True
+
+    def _parse_json_body(self, body: bytes) -> dict | None:
+        if not body:
+            return {}
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def _dispatch(self) -> None:
+        rt: RuntimeState = self.server.runtime
+        api_cfg = rt.api_cfg()
+        ip = self._client_ip(api_cfg)
+
+        rate_limit = int(api_cfg.get("rate_limit_per_min", 60))
+        if not rt.check_rate_limit(ip, rate_limit):
+            rt.log_auth_fail(ip, "rate_limited", self.command, self.path)
+            self._send_json(429, {"error": "too_many_requests"})
+            return
+
+        body, err_code = self._read_body()
+        if err_code is not None:
+            if err_code == 413:
+                self._send_json(413, {"error": "payload_too_large"})
+            else:
+                self._send_json(400, {"error": "invalid_request"})
+            return
+
+        if not self._verify_auth(body, api_cfg, ip):
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = urllib.parse.parse_qs(parsed.query)
+        method = self.command.upper()
+
+        # --- Query endpoints ---
+        if method == "GET" and path == "/api/v1/health":
+            self._send_json(200, {"ok": True, "service": "zt-moon-api", "timestamp": now_ts()})
+            return
+
+        if method == "GET" and path == "/api/v1/status":
+            ok, out = run_guard(["status-json"])
+            if not ok:
+                self._send_json(500, {"ok": False, "error": out})
+                return
+            try:
+                self._send_json(200, json.loads(out))
+            except json.JSONDecodeError:
+                self._send_json(500, {"ok": False, "error": "invalid_status_output"})
+            return
+
+        if method == "GET" and path == "/api/v1/whitelist":
+            ok, out = run_guard(["status-json"])
+            if not ok:
+                self._send_json(500, {"ok": False, "error": out})
+                return
+            data = json.loads(out)
+            self._send_json(200, {"ok": True, "whitelist": data.get("whitelist", [])})
+            return
+
+        if method == "GET" and path == "/api/v1/banned":
+            ok, out = run_guard(["status-json"])
+            if not ok:
+                self._send_json(500, {"ok": False, "error": out})
+                return
+            data = json.loads(out)
+            self._send_json(200, {"ok": True, "banned_ips": data.get("banned_ips", [])})
+            return
+
+        if method == "GET" and path == "/api/v1/logs":
+            raw_lines = (qs.get("lines") or ["15"])[0]
+            try:
+                n = max(1, min(int(raw_lines), 100))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "lines must be an integer"})
+                return
+            if not os.path.exists(LOG_PATH):
+                self._send_json(200, {"ok": True, "lines": []})
+                return
+            with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+                lines = [ln.rstrip("\n") for ln in f.readlines()[-n:]]
+            self._send_json(200, {"ok": True, "lines": lines})
+            return
+
+        if method == "GET" and path == "/api/v1/config/policy":
+            cfg = rt.reload_config()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "moon_port": int(cfg.get("moon_port", 9993)),
+                    "ban": cfg.get("ban", {}),
+                    "traffic": cfg.get("traffic", {}),
+                },
+            )
+            return
+
+        # --- Management endpoints ---
+        if method == "POST" and path == "/api/v1/whitelist":
+            data = self._parse_json_body(body)
+            if data is None:
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return
+            node_id = str(data.get("node_id") or "").strip().lower()
+            note = str(data.get("note") or "").strip()
+            if not NODE_ID_RE.match(node_id):
+                self._send_json(400, {"ok": False, "error": "node_id must be 10 hex characters"})
+                return
+            args = ["allow", node_id] + ([note] if note else [])
+            ok, out = run_guard(args)
+            self._send_json(200 if ok else 400, {"ok": ok, "message": out, "node_id": node_id})
+            return
+
+        if method == "DELETE" and path.startswith("/api/v1/whitelist/"):
+            node_id = path.split("/api/v1/whitelist/", 1)[1].strip().lower()
+            if not NODE_ID_RE.match(node_id):
+                self._send_json(400, {"ok": False, "error": "node_id must be 10 hex characters"})
+                return
+            ok, out = run_guard(["revoke", node_id])
+            self._send_json(200 if ok else 400, {"ok": ok, "message": out, "node_id": node_id})
+            return
+
+        if method == "POST" and path == "/api/v1/banned/clear":
+            ok, out = run_guard(["unban", "all"])
+            self._send_json(200 if ok else 500, {"ok": ok, "message": out})
+            return
+
+        if method == "DELETE" and path.startswith("/api/v1/banned/"):
+            raw_ip = urllib.parse.unquote(path.split("/api/v1/banned/", 1)[1].strip())
+            try:
+                ipaddress.ip_address(raw_ip)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid ip address"})
+                return
+            ok, out = run_guard(["unban", raw_ip])
+            self._send_json(200 if ok else 400, {"ok": ok, "message": out, "ip": raw_ip})
+            return
+
+        if method == "PUT" and path == "/api/v1/policy/ban":
+            data = self._parse_json_body(body)
+            if data is None:
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return
+            if "enabled" not in data and "duration_hours" not in data:
+                self._send_json(400, {"ok": False, "error": "enabled or duration_hours is required"})
+                return
+            os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+            with open(LOCK_PATH, "w", encoding="utf-8") as lockf:
+                fcntl.flock(lockf, fcntl.LOCK_EX)
+                cfg = load_json(CONFIG_PATH, {})
+                ban_cfg = cfg.setdefault("ban", {})
+                if "enabled" in data:
+                    if not isinstance(data["enabled"], bool):
+                        self._send_json(400, {"ok": False, "error": "enabled must be boolean"})
+                        return
+                    ban_cfg["enabled"] = data["enabled"]
+                if "duration_hours" in data:
+                    try:
+                        dur = float(data["duration_hours"])
+                        if dur <= 0:
+                            raise ValueError()
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": "duration_hours must be > 0"})
+                        return
+                    ban_cfg["duration_hours"] = dur
+                save_json(CONFIG_PATH, cfg, mode=0o600)
+            rt.reload_config(force=True)
+            log_sys(f"API 更新封禁策略: enabled={ban_cfg.get('enabled')} duration_hours={ban_cfg.get('duration_hours')}")
+            self._send_json(200, {"ok": True, "ban": ban_cfg})
+            return
+
+        if method == "PUT" and path == "/api/v1/policy/threshold":
+            data = self._parse_json_body(body)
+            if data is None:
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return
+            if "rate_mb_per_sec" not in data and "hourly_mb" not in data:
+                self._send_json(400, {"ok": False, "error": "rate_mb_per_sec or hourly_mb is required"})
+                return
+            os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+            with open(LOCK_PATH, "w", encoding="utf-8") as lockf:
+                fcntl.flock(lockf, fcntl.LOCK_EX)
+                cfg = load_json(CONFIG_PATH, {})
+                tr_cfg = cfg.setdefault("traffic", {})
+                if "rate_mb_per_sec" in data:
+                    try:
+                        rate = float(data["rate_mb_per_sec"])
+                        if rate <= 0:
+                            raise ValueError()
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": "rate_mb_per_sec must be > 0"})
+                        return
+                    tr_cfg["rate_mb_per_sec_threshold"] = rate
+                if "hourly_mb" in data:
+                    try:
+                        hourly = float(data["hourly_mb"])
+                        if hourly <= 0:
+                            raise ValueError()
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": "hourly_mb must be > 0"})
+                        return
+                    tr_cfg["hourly_mb_threshold"] = hourly
+                save_json(CONFIG_PATH, cfg, mode=0o600)
+            rt.reload_config(force=True)
+            log_sys(f"API 更新流量阈值: rate={tr_cfg.get('rate_mb_per_sec_threshold')} hourly={tr_cfg.get('hourly_mb_threshold')}")
+            self._send_json(200, {"ok": True, "traffic": tr_cfg})
+            return
+
+        if method == "POST" and path == "/api/v1/actions/check":
+            ok, out = run_guard(["check"], timeout=30)
+            self._send_json(200 if ok else 500, {"ok": ok, "message": out or "check completed"})
+            return
+
+        if method == "POST" and path == "/api/v1/actions/test-notify":
+            data = self._parse_json_body(body)
+            if data is None:
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return
+            mode = str(data.get("mode") or "notify").strip().lower()
+            if mode == "card":
+                ok, out = run_guard(["test-card"])
+            elif mode == "notify":
+                ok, out = run_guard(["test-notify"])
+            else:
+                self._send_json(400, {"ok": False, "error": "mode must be 'notify' or 'card'"})
+                return
+            self._send_json(200 if ok else 500, {"ok": ok, "mode": mode, "message": out})
+            return
+
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def do_GET(self):
+        self._dispatch()
+
+    def do_POST(self):
+        self._dispatch()
+
+    def do_PUT(self):
+        self._dispatch()
+
+    def do_DELETE(self):
+        self._dispatch()
+
+    def do_HEAD(self):
+        self._dispatch()
+
+    def do_OPTIONS(self):
+        self._dispatch()
+
+    def do_PATCH(self):
+        self._dispatch()
+
+
+def main():
+    runtime = RuntimeState()
+    api_cfg = runtime.api_cfg()
+    if not api_cfg.get("enabled", False):
+        log_sys("http_api.enabled=false，服务处于待命退出状态")
+        print("http_api.enabled is false; exiting.", file=sys.stderr)
+        sys.exit(0)
+
+    host = str(api_cfg.get("host") or "0.0.0.0").strip()
+    port = int(api_cfg.get("port", 8443))
+    cert_path = str(api_cfg.get("tls_cert") or "/etc/zt-moon-monitor/tls/server.crt").strip()
+    key_path = str(api_cfg.get("tls_key") or "/etc/zt-moon-monitor/tls/server.key").strip()
+    auth_log = str(api_cfg.get("auth_log_path") or DEFAULT_AUTH_LOG).strip()
+
+    # Ensure auth log exists so fail2ban can watch it immediately.
+    if not os.path.exists(auth_log):
+        append_log(auth_log, f"{fmt_ts(now_ts())} SERVICE_START host={host} port={port}")
+
+    try:
+        server = ReloadableTLSServer((host, port), GuardAPIHandler, runtime, cert_path, key_path)
+    except Exception as e:
+        log_sys(f"启动 HTTPS API 失败: {e}")
+        print(f"启动 HTTPS API 失败: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    def _on_sighup(signum, frame):
+        ok, msg = server.reload_tls()
+        log_sys(f"收到 SIGHUP: ok={ok} {msg}")
+
+    def _on_term(signum, frame):
+        log_sys("收到终止信号，准备退出")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGHUP, _on_sighup)
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    log_sys(f"HTTPS API 已启动: https://{host}:{port} (cert={cert_path})")
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        log_sys("HTTPS API 已停止")
+
+
+if __name__ == "__main__":
+    main()

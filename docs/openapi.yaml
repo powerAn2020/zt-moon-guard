@@ -1,0 +1,193 @@
+openapi: 3.0.3
+info:
+  title: zt-moon-guard HTTPS REST API
+  version: 1.0.0
+  description: |
+    ZeroTier Moon 防蹭带宽监控与自动封禁服务的内置 HTTPS REST API。
+    所有端点（包括 `/api/v1/health` 与未知扫描路径）均强制校验 HMAC-SHA256 签名、±60s 时间戳与一次性 Nonce 防重放。
+servers:
+  - url: https://{host}:{port}
+    variables:
+      host:
+        default: 203.0.113.10
+      port:
+        default: "8443"
+security:
+  - HmacTimestamp: []
+    HmacNonce: []
+    HmacSignature: []
+components:
+  securitySchemes:
+    HmacTimestamp:
+      type: apiKey
+      in: header
+      name: X-ZT-Timestamp
+      description: Unix 秒级时间戳（允许 ±60s 偏差）
+    HmacNonce:
+      type: apiKey
+      in: header
+      name: X-ZT-Nonce
+      description: 16~128 位一次性随机串（[A-Za-z0-9_.-]，120s 防重放）
+    HmacSignature:
+      type: apiKey
+      in: header
+      name: X-ZT-Signature
+      description: "小写 hex HMAC-SHA256(secret, METHOD\\nPATH_AND_QUERY\\nTIMESTAMP\\nNONCE\\nSHA256_HEX(BODY))"
+  responses:
+    Unauthorized:
+      description: 鉴权失败、过期或 Nonce 重放（统一极简响应并写入 fail2ban 日志）
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: unauthorized
+paths:
+  /api/v1/health:
+    get:
+      summary: 健康检查（需验签）
+      responses:
+        "200":
+          description: 服务正常
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  timestamp: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/status:
+    get:
+      summary: 获取完整运行状态 JSON（不含密钥）
+      responses:
+        "200": { description: 状态 JSON }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/whitelist:
+    get:
+      summary: 获取白名单列表及在线状态
+      responses:
+        "200": { description: 白名单列表 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      summary: 添加白名单节点并自动解封其关联 IP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [node_id]
+              properties:
+                node_id: { type: string, pattern: "^[0-9a-fA-F]{10}$" }
+                note: { type: string }
+      responses:
+        "200": { description: 添加成功 }
+        "400": { description: 参数非法 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/whitelist/{node_id}:
+    delete:
+      summary: 移除白名单节点
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-fA-F]{10}$" }
+      responses:
+        "200": { description: 移除成功 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/banned:
+    get:
+      summary: 获取当前封禁 IP 及剩余解封时间
+      responses:
+        "200": { description: 封禁列表 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/banned/{ip}:
+    delete:
+      summary: 手动解封指定 IP
+      parameters:
+        - name: ip
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 解封成功 }
+        "400": { description: IP 非法 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/banned/clear:
+    post:
+      summary: 清空全部封禁 IP
+      responses:
+        "200": { description: 已清空 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/logs:
+    get:
+      summary: 获取最近监控日志
+      parameters:
+        - name: lines
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        "200": { description: 日志行列表 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/config/policy:
+    get:
+      summary: 获取当前脱敏策略（不含密钥）
+      responses:
+        "200": { description: 策略配置 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/policy/ban:
+    put:
+      summary: 更新自动封禁开关或时长
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                duration_hours: { type: number, exclusiveMinimum: 0 }
+      responses:
+        "200": { description: 更新成功 }
+        "400": { description: 参数非法 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/policy/threshold:
+    put:
+      summary: 更新流量异常告警阈值
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rate_mb_per_sec: { type: number, exclusiveMinimum: 0 }
+                hourly_mb: { type: number, exclusiveMinimum: 0 }
+      responses:
+        "200": { description: 更新成功 }
+        "400": { description: 参数非法 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/actions/check:
+    post:
+      summary: 立即执行一次巡检
+      responses:
+        "200": { description: 巡检完成 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/actions/test-notify:
+    post:
+      summary: 发送测试通知或演示交互卡片
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [notify, card], default: notify }
+      responses:
+        "200": { description: 已发送 }
+        "401": { $ref: "#/components/responses/Unauthorized" }

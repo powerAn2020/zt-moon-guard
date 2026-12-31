@@ -1,0 +1,14 @@
+[Unit]
+Description=ZeroTier Moon Guard HTTPS REST API
+After=network-online.target zerotier-one.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zt-moon-api
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

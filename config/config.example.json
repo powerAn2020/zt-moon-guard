@@ -29,5 +29,17 @@
     "rate_mb_per_sec_threshold": 5.0,
     "hourly_mb_threshold": 1024,
     "alert_cooldown_sec": 1800
+  },
+  "http_api": {
+    "enabled": false,
+    "host": "0.0.0.0",
+    "port": 8443,
+    "secret": "REPLACE_WITH_128_HEX_SECRET",
+    "tls_cert": "/etc/zt-moon-monitor/tls/server.crt",
+    "tls_key": "/etc/zt-moon-monitor/tls/server.key",
+    "timestamp_window_sec": 60,
+    "rate_limit_per_min": 60,
+    "auth_log_path": "/var/log/zt-moon-api-auth.log",
+    "trusted_proxies": []
   }
 }

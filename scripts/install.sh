@@ -29,12 +29,25 @@ fi
 
 install -m 0755 "${REPO_ROOT}/bin/zt-moon-guard" /usr/local/bin/zt-moon-guard
 install -m 0755 "${REPO_ROOT}/bin/zt-moon-aibot" /usr/local/bin/zt-moon-aibot
+install -m 0755 "${REPO_ROOT}/bin/zt-moon-api" /usr/local/bin/zt-moon-api
+install -m 0755 "${REPO_ROOT}/scripts/setup-tls.sh" /usr/local/bin/zt-moon-tls
 
 install -m 0644 "${REPO_ROOT}/systemd/zt-moon-guard.service" /etc/systemd/system/zt-moon-guard.service
 install -m 0644 "${REPO_ROOT}/systemd/zt-moon-guard.timer" /etc/systemd/system/zt-moon-guard.timer
 install -m 0644 "${REPO_ROOT}/systemd/zt-moon-aibot.service" /etc/systemd/system/zt-moon-aibot.service
+install -m 0644 "${REPO_ROOT}/systemd/zt-moon-api.service" /etc/systemd/system/zt-moon-api.service
 
-install -d -m 0700 /etc/zt-moon-monitor /var/lib/zt-moon-monitor
+install -d -m 0700 /etc/zt-moon-monitor /etc/zt-moon-monitor/tls /var/lib/zt-moon-monitor
+
+if command -v fail2ban-client >/dev/null 2>&1; then
+  install -m 0644 "${REPO_ROOT}/fail2ban/filter.d/zt-moon-api.conf" /etc/fail2ban/filter.d/zt-moon-api.conf
+  if [[ ! -f /etc/fail2ban/jail.d/zt-moon-api.local ]]; then
+    install -m 0644 "${REPO_ROOT}/fail2ban/jail.d/zt-moon-api.local" /etc/fail2ban/jail.d/zt-moon-api.local
+  fi
+  echo "已安装 fail2ban 规则（请核对 /etc/fail2ban/jail.d/zt-moon-api.local 中的 port 与 http_api.port 一致）"
+else
+  echo "提示：未检测到 fail2ban，如需 API 防爆破请先安装 fail2ban 后复制 fail2ban/ 目录下的规则。"
+fi
 
 if [[ ! -f /etc/zt-moon-monitor/config.json ]]; then
   install -m 0600 "${REPO_ROOT}/config/config.example.json" /etc/zt-moon-monitor/config.json
@@ -58,4 +71,9 @@ cat << 'EOF'
 4. 绑定与验证：
    - 智能机器人长连接：在企业微信单聊向机器人发送 /bind，再发送 /help 与 /test card
    - 群机器人 Webhook：执行 zt-moon-guard test-notify
+5. （可选）启用 HTTPS REST API 与 ACME 证书：
+   - 生成 128 位 HMAC 密钥：sudo zt-moon-guard api-rotate-key
+   - 签发证书：sudo zt-moon-tls acme-http <公网IP或域名>（或 self-signed <IP>）
+   - 在 config.json 中将 http_api.enabled 设为 true 并启动：sudo systemctl enable --now zt-moon-api.service
+   - 详见 docs/API.md
 EOF

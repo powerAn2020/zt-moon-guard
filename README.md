@@ -22,6 +22,7 @@ ZeroTier 的自建 Moon 节点默认**没有客户端鉴权机制**：任何知�
   - **通道 2（推荐）**：企业微信《智能机器人长连接》WebSocket 协议（`wecom_aibot`，`wss://openws.work.weixin.qq.com`，支持 30 秒心跳保活、断线退避重连与主动推送）。
 - **交互式告警卡片**：检测到陌生节点时推送 `button_interaction` 模板卡片，支持一键点击 **[加白并解封]** / **[仅解封IP]** / **[保持封禁]**（若卡片接口异常则自动降级为 Markdown 消息）。
 - **严格管理员鉴权**：机器人远程运维指令与卡片按钮回调均**仅限单聊**且仅允许 `admin_users` 白名单中的企业微信 `userid` 操作；所有指令严格要求以 `/` 开头，减少误触发。
+- **安全 HTTPS REST API（可选）**：内置 TLS 1.2+ 与 `SIGHUP` 证书热重载，支持 `acme.sh` 自动签发 Let's Encrypt 纯 IP/域名证书，采用 **128 位超长密钥 + HMAC-SHA256 + 时间戳 + Nonce 防重放**、零指纹全鉴权及 **`fail2ban`（`nftables` 后端）** 防爆破联动。
 
 ## 环境要求
 
@@ -37,16 +38,26 @@ ZeroTier 的自建 Moon 节点默认**没有客户端鉴权机制**：任何知�
 zt-moon-guard/
 ├── bin/
 │   ├── zt-moon-guard          # 监控、nftables 控制与 CLI 主程序
-│   └── zt-moon-aibot          # 企业微信智能机器人 WebSocket 长连接守护进程
+│   ├── zt-moon-aibot          # 企业微信智能机器人 WebSocket 长连接守护进程
+│   └── zt-moon-api            # 内置 HTTPS REST API 服务（HMAC 防重放 + 证书热重载）
 ├── config/
 │   └── config.example.json    # 脱敏配置模板
+├── docs/
+│   ├── API.md                 # 完整 API 文档、签名规范与多语言示例
+│   └── openapi.yaml           # OpenAPI 3.0.3 规范
+├── fail2ban/
+│   ├── filter.d/zt-moon-api.conf
+│   └── jail.d/zt-moon-api.local
 ├── scripts/
 │   ├── install.sh             # 一键安装脚本
-│   └── uninstall.sh           # 一键卸载脚本（支持 --purge）
+│   ├── uninstall.sh           # 一键卸载脚本（支持 --purge）
+│   ├── setup-tls.sh           # ACME 自动签发 / 自签证书脚本
+│   └── api-client.py          # 零依赖 HMAC 签名测试客户端
 ├── systemd/
 │   ├── zt-moon-guard.service  # 单次巡检服务单元
 │   ├── zt-moon-guard.timer    # 每 60 秒触发一次巡检
-│   └── zt-moon-aibot.service  # 智能机器人长连接常驻服务
+│   ├── zt-moon-aibot.service  # 智能机器人长连接常驻服务
+│   └── zt-moon-api.service    # HTTPS REST API 常驻服务（支持 reload）
 ├── .gitignore
 ├── LICENSE
 └── README.md
@@ -221,6 +232,17 @@ nft list table inet zt_moon_guard            # 查看 nftables 规则、封禁�
 systemctl status zt-moon-guard.timer zt-moon-aibot.service
 tail -f /var/log/zt-moon-monitor.log
 ```
+
+## HTTPS REST API 与 Fail2ban 联动
+
+本项目提供独立的安全 HTTPS REST API（`bin/zt-moon-api`），方便外部监控或自动化平台集成：
+
+- **128 位随机 Secret + HMAC-SHA256 + ±60s 时间戳 + Nonce 防重放**；
+- **零指纹全鉴权**：所有路径（含 `/api/v1/health` 与未知探测路径）一律先验签，失败统一返回极简 `401` 并写入 `/var/log/zt-moon-api-auth.log`；
+- **Fail2ban**：默认 `10m` 内失败 `5` 次即通过 `nftables` 封禁 API TCP 端口 `24h`（惯犯递增至 `30d`）；
+- **ACME 自动证书**：`zt-moon-tls acme-http <公网IP或域名>` 支持 Let's Encrypt 纯 IP `shortlived` 与域名自动签发/续期，通过 `SIGHUP` 无中断热重载证书。
+
+完整说明、签名算法、OpenAPI 3.0 规范与多语言调用示例请查阅：[docs/API.md](./docs/API.md) 与 [docs/openapi.yaml](./docs/openapi.yaml)。
 
 ## 卸载
 

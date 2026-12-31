@@ -1,0 +1,14 @@
+[zt-moon-api]
+enabled = true
+port = 8443
+protocol = tcp
+filter = zt-moon-api
+logpath = /var/log/zt-moon-api-auth.log
+backend = auto
+banaction = nftables-multiport
+maxretry = 5
+findtime = 10m
+bantime = 24h
+bantime.increment = true
+bantime.factor = 2
+bantime.maxtime = 30d

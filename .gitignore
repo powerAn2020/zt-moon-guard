@@ -4,6 +4,9 @@ state.json
 *.log
 *.secret
 *.moon
+*.crt
+*.key
+*.pem
 __pycache__/
 *.pyc
 .env*
