@@ -42,6 +42,8 @@
 sudo zt-moon-guard api-rotate-key
 ```
 
+> 亦可由单聊管理员向企业微信智能机器人发送 `/api-rotate`，自动轮换 128 位密钥并热重载 `zt-moon-api.service`（保存新密钥后请及时删除对应聊天消息）。
+
 ### 2.2 签发 TLS 证书（三选一）
 
 1. **ACME + HTTP-01（支持纯公网 IP 与域名，推荐）**  

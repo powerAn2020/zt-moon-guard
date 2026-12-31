@@ -199,6 +199,7 @@ sudo systemctl enable --now zt-moon-guard.timer zt-moon-aibot.service
 | 控制 | `/ban [on\|off]` | 查看或开关陌生节点自动封禁 |
 | 控制 | `/threshold [速率MB/s] [小时MB]` | 查看或调整流量告警阈值（例：`/threshold 8 2048`） |
 | 绑定 | `/bind` | 将当前单聊绑定为告警接收会话 |
+| 密钥 | `/api-rotate` | 轮换 128 位 HTTP API 密钥并自动热重载服务（注意及时删除聊天记录） |
 | 测试 | `/test` / `/test card` | 发送测试通知；加 `card` 发送按钮交互测试卡片 |
 
 ### 陌生节点告警交互卡片

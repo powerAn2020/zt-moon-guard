@@ -36,6 +36,7 @@ HELP_MD = """**📖 ZeroTier Moon Guard 指令手册**
 - `/ban [on|off]` — 查看或开关陌生节点自动封禁
 - `/threshold [速率MB/s] [小时MB]` — 查看或调整流量告警阈值（例：`/threshold 8 2048`）
 - `/bind` — 将当前单聊设为告警接收会话
+- `/api-rotate` — 轮换 128 位 HTTP API 密钥并热重载服务（注意及时删除聊天记录）
 - `/test [card]` — 发送测试通知（加 `card` 发送按钮交互测试卡片）"""
 
 
@@ -229,6 +230,33 @@ class WeComAIBotDaemon:
             save_config(cfg)
             log(f"管理员 {userid} 执行 /bind 绑定告警会话")
             return f"**✅ 已绑定单聊告警会话**\n> 管理员/会话：`{userid}`"
+
+        if cmd == "api-rotate":
+            ok, out = await asyncio.to_thread(run_guard, ["api-rotate-key"])
+            if not ok:
+                return f"❌ 轮换密钥失败：{out}"
+
+            def _reload_api():
+                try:
+                    res = subprocess.run(
+                        ["systemctl", "reload-or-restart", "zt-moon-api.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    return res.returncode == 0, (res.stderr or res.stdout or "").strip()
+                except Exception as e:
+                    return False, str(e)
+
+            reload_ok, reload_err = await asyncio.to_thread(_reload_api)
+            log(f"管理员 {userid} 通过机器人轮换了 HTTP API 密钥 (reload_ok={reload_ok})")
+            reload_line = "已热重载 `zt-moon-api.service`" if reload_ok else f"热重载失败：{reload_err}"
+            return (
+                f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
+                f"> 状态：{reload_line}\n"
+                f"```\n{out[:1000]}\n```\n"
+                f"> ⚠️ 请妥善保存后及时删除本条聊天消息，避免密钥长期留在聊天记录中。"
+            )
 
         if cmd == "test":
             sub = args[0].lower() if args else ""
