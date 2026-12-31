@@ -199,8 +199,12 @@ sudo systemctl enable --now zt-moon-guard.timer zt-moon-aibot.service
 | 控制 | `/ban [on\|off]` | 查看或开关陌生节点自动封禁 |
 | 控制 | `/threshold [速率MB/s] [小时MB]` | 查看或调整流量告警阈值（例：`/threshold 8 2048`） |
 | 绑定 | `/bind` | 将当前单聊绑定为告警接收会话 |
-| 密钥 | `/api-rotate` | 轮换 128 位 HTTP API 密钥并自动热重载服务（注意及时删除聊天记录） |
 | 测试 | `/test` / `/test card` | 发送测试通知；加 `card` 发送按钮交互测试卡片 |
+| **API** | `/api` / `/api help` | 打开 HTTP API 专属管理菜单 |
+| **API** | `/api status` / `/api url` | 查看 API 状态、公网地址、TLS 证书与 Fail2ban 统计；`/api url` 输出纯净地址 |
+| **API** | `/api on` / `/api off` / `/api reload` | 持久化启用/停用 API（联动 `systemd` 自启）或热重载 TLS 证书 |
+| **API** | `/api rotate` | 轮换 128 位 HMAC 密钥并自动热重载服务（注意及时删除聊天记录） |
+| **API** | `/api panel` | 弹出带 **[启用/停用]** 与 **[重载证书]** 按钮的交互控制卡片 |
 
 ### 陌生节点告警交互卡片
 
@@ -222,6 +226,7 @@ zt-moon-guard revoke <10位NodeID>            # 移除白名单
 zt-moon-guard unban <IP|all>                 # 手动解封指定 IP 或全部
 zt-moon-guard ban [on|off]                   # 查看或开关自动封禁
 zt-moon-guard threshold [速率] [小时MB]       # 查看或修改流量阈值
+zt-moon-guard api {status|url|on|off|reload|rotate}  # HTTP API 启停、地址、证书与密钥管理
 zt-moon-guard test-notify                    # 测试全部已配置通知通道
 zt-moon-guard test-card                      # 发送智能机器人演示交互卡片
 ```

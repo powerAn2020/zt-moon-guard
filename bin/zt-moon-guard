@@ -677,15 +677,208 @@ def build_status_json(cfg, state) -> dict:
     }
 
 
-def do_api_rotate_key(cfg):
-    new_secret = secrets.token_hex(64)
+def detect_api_base_url(cfg) -> str:
+    api_cfg = cfg.get("http_api", {})
+    explicit = (api_cfg.get("public_base_url") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    port = int(api_cfg.get("port", 8443))
+    cert_path = (api_cfg.get("tls_cert") or "/etc/zt-moon-monitor/tls/server.crt").strip()
+    host = ""
+    if cert_path and os.path.exists(cert_path):
+        res = run_cmd(["openssl", "x509", "-in", cert_path, "-noout", "-ext", "subjectAltName"])
+        if res.returncode == 0:
+            m = re.search(r"IP Address:([0-9a-fA-F.:]+)", res.stdout)
+            if not m:
+                m = re.search(r"DNS:([^,\s]+)", res.stdout)
+            if m:
+                host = m.group(1).strip()
+    if not host:
+        host = (api_cfg.get("host") or "127.0.0.1").strip()
+        if host in ("0.0.0.0", "::", ""):
+            host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"https://{host}:{port}"
+
+
+def get_tls_cert_info(cert_path: str) -> dict:
+    if not cert_path or not os.path.exists(cert_path):
+        return {"exists": False, "path": cert_path, "issuer": "", "not_after": ""}
+    res = run_cmd(["openssl", "x509", "-in", cert_path, "-noout", "-issuer", "-enddate"])
+    if res.returncode != 0:
+        return {"exists": True, "path": cert_path, "issuer": "解析失败", "not_after": ""}
+    issuer, not_after = "", ""
+    for line in res.stdout.splitlines():
+        if line.startswith("issuer="):
+            issuer = line.split("=", 1)[1].strip()
+        elif line.startswith("notAfter="):
+            not_after = line.split("=", 1)[1].strip()
+    return {"exists": True, "path": cert_path, "issuer": issuer, "not_after": not_after}
+
+
+def get_fail2ban_api_info() -> dict:
+    res = run_cmd(["fail2ban-client", "status", "zt-moon-api"])
+    if res.returncode != 0:
+        return {"active": False, "currently_failed": 0, "currently_banned": 0, "total_banned": 0, "banned_ips": []}
+    out = res.stdout
+    def _num(pat: str) -> int:
+        m = re.search(pat, out)
+        return int(m.group(1)) if m else 0
+    m_ips = re.search(r"Banned IP list:\s*(.*)", out)
+    ips = m_ips.group(1).split() if m_ips and m_ips.group(1).strip() else []
+    return {
+        "active": True,
+        "currently_failed": _num(r"Currently failed:\s*(\d+)"),
+        "currently_banned": _num(r"Currently banned:\s*(\d+)"),
+        "total_banned": _num(r"Total banned:\s*(\d+)"),
+        "banned_ips": ips,
+    }
+
+
+def _systemctl_query(action: str) -> str:
+    res = run_cmd(["systemctl", action, "zt-moon-api.service"])
+    return (res.stdout or res.stderr or "unknown").strip()
+
+
+def build_api_info(cfg) -> dict:
+    api_cfg = cfg.get("http_api", {})
+    host = (api_cfg.get("host") or "0.0.0.0").strip()
+    port = int(api_cfg.get("port", 8443))
+    cert_path = (api_cfg.get("tls_cert") or "/etc/zt-moon-monitor/tls/server.crt").strip()
+    secret = (api_cfg.get("secret") or "").strip()
+    active_state = _systemctl_query("is-active")
+    enabled_state = _systemctl_query("is-enabled")
+    return {
+        "enabled": bool(api_cfg.get("enabled", False)),
+        "service_active": active_state == "active",
+        "service_state": active_state,
+        "service_enabled": enabled_state,
+        "listen": f"{host}:{port}",
+        "port": port,
+        "base_url": detect_api_base_url(cfg),
+        "secret_configured": bool(secret and not secret.startswith("REPLACE_WITH_")),
+        "cert": get_tls_cert_info(cert_path),
+        "fail2ban": get_fail2ban_api_info(),
+    }
+
+
+def _reload_api_service() -> tuple[bool, str]:
+    res = run_cmd(["systemctl", "reload-or-restart", "zt-moon-api.service"])
+    return res.returncode == 0, (res.stderr or res.stdout or "").strip()
+
+
+API_USAGE = "用法: zt-moon-guard api {help|status|url|on|off|reload|rotate|info-json}"
+
+
+def do_api(cfg, args: list[str]):
+    sub = args[0].lower() if args else "help"
     api_cfg = cfg.setdefault("http_api", {})
-    api_cfg["secret"] = new_secret
-    save_json(CONFIG_PATH, cfg, mode=0o600)
-    log("已轮换 HTTP API HMAC 密钥 (128 hex chars / 512-bit)")
-    print(f"已生成并保存新的 128 位 HMAC 密钥：\n{new_secret}\n")
-    print("请执行以下命令使服务热加载新密钥：")
-    print("  systemctl reload-or-restart zt-moon-api.service")
+
+    if sub in ("help", "-h", "--help"):
+        print("=== zt-moon-guard api 管理子命令 ===")
+        print("  api status     查看 API 运行状态、地址、TLS 证书与 Fail2ban 统计")
+        print("  api url        输出纯净 API 根地址（方便复制）")
+        print("  api on         持久化启用 API（写 enabled=true 并开机自启）")
+        print("  api off        持久化停用 API（写 enabled=false 并取消自启，不动 UFW）")
+        print("  api reload     热重载 TLS 证书与配置（SIGHUP）")
+        print("  api rotate     轮换 128 位 HMAC 密钥并自动热重载服务")
+        print("  api info-json  输出 API 结构化状态 JSON（不含密钥）")
+        return
+
+    if sub == "info-json":
+        print(json.dumps(build_api_info(cfg), ensure_ascii=False, indent=2))
+        return
+
+    if sub == "url":
+        print(detect_api_base_url(cfg))
+        return
+
+    if sub == "status":
+        info = build_api_info(cfg)
+        cert = info["cert"]
+        f2b = info["fail2ban"]
+        st_label = "🟢 运行中 (active)" if info["service_active"] else f"🔴 未运行 ({info['service_state']})"
+        print("=== HTTP API 服务状态 ===")
+        print(f"服务状态: {st_label} | 开机自启: {info['service_enabled']} | 配置开关: {'开启' if info['enabled'] else '关闭'}")
+        print(f"监听地址: {info['listen']} | API 地址: {info['base_url']}")
+        print(f"HMAC 密钥: {'已配置 (128位)' if info['secret_configured'] else '未配置 (请执行 zt-moon-guard api rotate)'}")
+        if cert["exists"]:
+            print(f"TLS 证书: {cert['issuer'] or '未知'} | 到期: {cert['not_after'] or '未知'}")
+        else:
+            print(f"TLS 证书: 不存在 ({cert['path']})")
+        if f2b["active"]:
+            ips_str = f" ({', '.join(f2b['banned_ips'])})" if f2b["banned_ips"] else ""
+            print(f"Fail2ban: 保护中 | 当前失败 {f2b['currently_failed']} | 当前封禁 {f2b['currently_banned']}{ips_str} | 累计封禁 {f2b['total_banned']}")
+        else:
+            print("Fail2ban: 未启用或无 zt-moon-api jail")
+        print("常用入口: /api/v1/health | /api/v1/status | /api/v1/whitelist | /api/v1/banned")
+        return
+
+    if sub == "on":
+        cert_path = (api_cfg.get("tls_cert") or "/etc/zt-moon-monitor/tls/server.crt").strip()
+        key_path = (api_cfg.get("tls_key") or "/etc/zt-moon-monitor/tls/server.key").strip()
+        if not os.path.exists(cert_path) or not os.path.exists(key_path):
+            print(f"错误：TLS 证书或私钥不存在（{cert_path}），请先执行 zt-moon-tls 签发证书。", file=sys.stderr)
+            sys.exit(1)
+        generated_key = False
+        sec = (api_cfg.get("secret") or "").strip()
+        if not sec or sec.startswith("REPLACE_WITH_"):
+            api_cfg["secret"] = secrets.token_hex(64)
+            generated_key = True
+        api_cfg["enabled"] = True
+        save_json(CONFIG_PATH, cfg, mode=0o600)
+        en_res = run_cmd(["systemctl", "enable", "--now", "zt-moon-api.service"])
+        if en_res.returncode != 0:
+            print(f"启动 zt-moon-api.service 失败: {(en_res.stderr or en_res.stdout).strip()}", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(0.8)
+        is_act = _systemctl_query("is-active")
+        log(f"HTTP API 已启用 (service_state={is_act}, generated_key={generated_key})")
+        print(f"已启用 HTTP API（状态：{is_act}，已开启开机自启）")
+        print(f"API 地址：{detect_api_base_url(cfg)}")
+        if generated_key:
+            print("提示：检测到未配置密钥，已自动生成 128 位随机密钥（如需查看请执行 api rotate 或读取 config.json）。")
+        return
+
+    if sub == "off":
+        api_cfg["enabled"] = False
+        save_json(CONFIG_PATH, cfg, mode=0o600)
+        dis_res = run_cmd(["systemctl", "disable", "--now", "zt-moon-api.service"])
+        if dis_res.returncode != 0:
+            print(f"停用 zt-moon-api.service 警告: {(dis_res.stderr or dis_res.stdout).strip()}", file=sys.stderr)
+        is_act = _systemctl_query("is-active")
+        log(f"HTTP API 已停用 (service_state={is_act})")
+        print(f"已停用 HTTP API（状态：{is_act}，已关闭开机自启；UFW 端口规则保持不变）")
+        return
+
+    if sub == "reload":
+        ok, err = _reload_api_service()
+        log(f"HTTP API 热重载: ok={ok} {err}")
+        if ok:
+            print("已热重载 zt-moon-api.service（TLS 证书与配置已刷新）")
+        else:
+            print(f"热重载失败: {err}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if sub == "rotate":
+        new_secret = secrets.token_hex(64)
+        api_cfg["secret"] = new_secret
+        save_json(CONFIG_PATH, cfg, mode=0o600)
+        reloaded = False
+        reload_msg = "服务当前未运行，下次启动生效"
+        if _systemctl_query("is-active") == "active":
+            ok, err = _reload_api_service()
+            reloaded = ok
+            reload_msg = "已热重载 zt-moon-api.service" if ok else f"热重载失败: {err}"
+        log(f"已轮换 HTTP API HMAC 密钥 (128 hex chars / 512-bit, reloaded={reloaded})")
+        print(f"已生成并保存新的 128 位 HMAC 密钥：\n{new_secret}\n")
+        print(f"服务状态：{reload_msg}")
+        return
+
+    print(f"未知 api 子命令 '{sub}'，{API_USAGE}", file=sys.stderr)
+    sys.exit(1)
 
 
 def do_banned(state):
@@ -816,7 +1009,7 @@ def do_unban(state, target: str):
         print(f"已解封 {target}" if (removed_nft or removed_st) else f"未在封禁列表中找到 {target}")
 
 
-USAGE = "用法: zt-moon-guard {check|status|status-json|list|banned|log [N]|allow <node_id> [备注]|revoke <node_id>|unban <ip|all>|ban [on|off] [小时]|threshold [速率] [小时MB]|api-rotate-key|test-notify|test-card}"
+USAGE = "用法: zt-moon-guard {check|status|status-json|list|banned|log [N]|allow <node_id> [备注]|revoke <node_id>|unban <ip|all>|ban [on|off] [小时]|threshold [速率] [小时MB]|api {status|url|on|off|reload|rotate}|test-notify|test-card}"
 
 
 def main():
@@ -836,8 +1029,8 @@ def main():
             do_status(cfg, state)
         elif cmd == "status-json":
             print(json.dumps(build_status_json(cfg, state), ensure_ascii=False, indent=2))
-        elif cmd == "api-rotate-key":
-            do_api_rotate_key(cfg)
+        elif cmd == "api":
+            do_api(cfg, sys.argv[2:])
         elif cmd in ("list", "whitelist"):
             allowed = cfg.get("allowed_nodes", {})
             print(f"=== 白名单节点 (共 {len(allowed)} 个，来源: {CONFIG_PATH}) ===")

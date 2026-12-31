@@ -7,7 +7,7 @@
 ## 1. 安全架构概览
 
 - **传输安全**：服务内置 TLS 1.2+（支持 `acme.sh` 自动签发 Let's Encrypt 纯公网 IP `shortlived` 证书 / 域名证书，以及自签 ECDSA P-256 兜底），支持 `SIGHUP`（`systemctl reload zt-moon-api`）无中断热重载证书。
-- **超长密钥**：单级 128 位十六进制随机密钥（512-bit 高熵，`secrets.token_hex(64)`），保存于 `/etc/zt-moon-monitor/config.json`（权限 `600`），通过 `zt-moon-guard api-rotate-key` 一键轮换。
+- **超长密钥**：单级 128 位十六进制随机密钥（512-bit 高熵，`secrets.token_hex(64)`），保存于 `/etc/zt-moon-monitor/config.json`（权限 `600`），通过 `zt-moon-guard api rotate` 一键轮换。
 - **HMAC-SHA256 + 时间戳 + Nonce 防重放**：每次请求必须携带 `X-ZT-Timestamp`、`X-ZT-Nonce`、`X-ZT-Signature`，服务端使用 `hmac.compare_digest` 恒定时间校验。
 - **零指纹全鉴权**：**所有路径和所有方法**（包括 `/api/v1/health` 与任意未知路径如 `/.env`、`/admin`）一律先验签。失败统一返回极简 `401 Unauthorized` + `{"error":"unauthorized"}`，不暴露任何框架指纹或失败原因；同时隐藏 `Server` 响应头。
 - **Fail2ban 深度联动**：所有鉴权失败与超频请求写入专用审计日志 `/var/log/zt-moon-api-auth.log`，由 `fail2ban`（`nftables-multiport`）自动封禁源 IP 对 API TCP 端口的访问（默认 10 分钟内失败 5 次封禁 24 小时，惯犯递增至 30 天，不影响 SSH 与 Moon UDP 端口）。
@@ -39,10 +39,15 @@
 生成超长随机密钥（执行后自行安全保存，勿提交到 Git）：
 
 ```bash
-sudo zt-moon-guard api-rotate-key
+sudo zt-moon-guard api rotate    # 轮换 128 位 HMAC 密钥并自动热重载
+sudo zt-moon-guard api on        # 持久化启用 API 服务（开启开机自启）
+sudo zt-moon-guard api off       # 持久化停用 API 服务（关闭开机自启，不动 UFW）
+sudo zt-moon-guard api status    # 查看运行状态、公网地址、TLS 证书与 Fail2ban 统计
+sudo zt-moon-guard api url       # 仅输出纯净 API 根地址
+sudo zt-moon-guard api reload    # 热重载 TLS 证书与配置
 ```
 
-> 亦可由单聊管理员向企业微信智能机器人发送 `/api-rotate`，自动轮换 128 位密钥并热重载 `zt-moon-api.service`（保存新密钥后请及时删除对应聊天消息）。
+> 亦可由单聊管理员向企业微信智能机器人发送 `/api` 打开专属管理菜单（支持 `/api status`、`/api url`、`/api on`、`/api off`、`/api reload`、`/api rotate` 以及 `/api panel` 交互式按钮卡片）。
 
 ### 2.2 签发 TLS 证书（三选一）
 

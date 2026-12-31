@@ -72,8 +72,8 @@ cat << 'EOF'
    - 智能机器人长连接：在企业微信单聊向机器人发送 /bind，再发送 /help 与 /test card
    - 群机器人 Webhook：执行 zt-moon-guard test-notify
 5. （可选）启用 HTTPS REST API 与 ACME 证书：
-   - 生成 128 位 HMAC 密钥：sudo zt-moon-guard api-rotate-key
+   - 生成 128 位 HMAC 密钥：sudo zt-moon-guard api rotate
    - 签发证书：sudo zt-moon-tls acme-http <公网IP或域名>（或 self-signed <IP>）
-   - 在 config.json 中将 http_api.enabled 设为 true 并启动：sudo systemctl enable --now zt-moon-api.service
+   - 启用服务：sudo zt-moon-guard api on（查看地址与状态：sudo zt-moon-guard api status）
    - 详见 docs/API.md
 EOF

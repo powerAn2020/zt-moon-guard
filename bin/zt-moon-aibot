@@ -36,8 +36,56 @@ HELP_MD = """**📖 ZeroTier Moon Guard 指令手册**
 - `/ban [on|off]` — 查看或开关陌生节点自动封禁
 - `/threshold [速率MB/s] [小时MB]` — 查看或调整流量告警阈值（例：`/threshold 8 2048`）
 - `/bind` — 将当前单聊设为告警接收会话
-- `/api-rotate` — 轮换 128 位 HTTP API 密钥并热重载服务（注意及时删除聊天记录）
-- `/test [card]` — 发送测试通知（加 `card` 发送按钮交互测试卡片）"""
+- `/test [card]` — 发送测试通知（加 `card` 发送按钮交互测试卡片）
+
+**4. HTTP API 管理**
+- `/api` — 打开 HTTP API 专属管理菜单（启停、地址、证书与密钥）
+- `/api panel` — 弹出 API 交互控制卡片（按钮一键启用/停用/重载证书）"""
+
+API_HELP_MD = """**🌐 HTTP API 专属管理菜单**
+> 权限：仅限单聊管理员；启停会持久化修改配置与开机自启（不动 UFW）
+
+- `/api status` — 查看运行状态、公网地址、TLS 证书与 Fail2ban 统计
+- `/api url` — 仅输出 API 根地址与常用入口路径（方便复制）
+- `/api on` — 持久化启用 API 服务并开启开机自启
+- `/api off` — 持久化停用 API 服务并关闭开机自启
+- `/api reload` — 热重载 TLS 证书与配置（`SIGHUP`）
+- `/api rotate` — 轮换 128 位 HMAC 密钥并自动热重载（请及时删除聊天记录）
+- `/api panel` — 弹出带 **[启用/停用]** 与 **[重载证书]** 按钮的交互控制卡片"""
+
+
+def build_api_panel_card(info: dict, notice: str = "", task_id: str = "") -> dict:
+    active = bool(info.get("service_active"))
+    base_url = str(info.get("base_url") or "-")
+    cert = info.get("cert") or {}
+    cert_exp = str(cert.get("not_after") or "未配置")[:32]
+    f2b = info.get("fail2ban") or {}
+    if f2b.get("active"):
+        f2b_text = f"当前 {f2b.get('currently_banned', 0)} / 累计 {f2b.get('total_banned', 0)}"
+    else:
+        f2b_text = "未启用"
+    title = "🟢 HTTP API 运行中" if active else "🔴 HTTP API 已停用"
+    desc = notice[:60] if notice else f"监听 {info.get('listen', '-')} | 自启 {info.get('service_enabled', '-')}"
+    if active:
+        buttons = [
+            {"text": "停用 API", "style": 3, "key": "api_off"},
+            {"text": "重载证书", "style": 2, "key": "api_reload"},
+        ]
+    else:
+        buttons = [
+            {"text": "启用 API", "style": 1, "key": "api_on"},
+        ]
+    return {
+        "card_type": "button_interaction",
+        "main_title": {"title": title, "desc": desc},
+        "horizontal_content_list": [
+            {"keyname": "API 地址", "value": base_url[:64]},
+            {"keyname": "证书到期", "value": cert_exp},
+            {"keyname": "Fail2ban", "value": f2b_text},
+        ],
+        "button_list": buttons,
+        "task_id": task_id or f"api_panel_{now_ts()}",
+    }
 
 
 def now_ts() -> int:
@@ -231,32 +279,54 @@ class WeComAIBotDaemon:
             log(f"管理员 {userid} 执行 /bind 绑定告警会话")
             return f"**✅ 已绑定单聊告警会话**\n> 管理员/会话：`{userid}`"
 
-        if cmd == "api-rotate":
-            ok, out = await asyncio.to_thread(run_guard, ["api-rotate-key"])
-            if not ok:
-                return f"❌ 轮换密钥失败：{out}"
-
-            def _reload_api():
+        if cmd == "api":
+            sub = args[0].lower() if args else "help"
+            if sub == "help":
+                return API_HELP_MD
+            if sub == "status":
+                ok, out = await asyncio.to_thread(run_guard, ["api", "status"])
+                return f"```\n{out[:3800]}\n```" if ok else f"❌ {out}"
+            if sub == "url":
+                ok, out = await asyncio.to_thread(run_guard, ["api", "url"])
+                if not ok:
+                    return f"❌ {out}"
+                return (
+                    f"**🌐 HTTP API 地址**\n`{out}`\n"
+                    "> 常用入口：`/api/v1/health` · `/api/v1/status` · `/api/v1/whitelist` · `/api/v1/banned`"
+                )
+            if sub in ("on", "off", "reload"):
+                ok, out = await asyncio.to_thread(run_guard, ["api", sub])
+                return f"{'✅' if ok else '❌'} {out}"
+            if sub == "rotate":
+                ok, out = await asyncio.to_thread(run_guard, ["api", "rotate"])
+                if not ok:
+                    return f"❌ 轮换密钥失败：{out}"
+                log(f"管理员 {userid} 通过机器人轮换了 HTTP API 密钥")
+                return (
+                    f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
+                    f"```\n{out[:1200]}\n```\n"
+                    f"> ⚠️ 请妥善保存后及时删除本条聊天消息，避免密钥长期留在聊天记录中。"
+                )
+            if sub == "panel":
+                ok, out = await asyncio.to_thread(run_guard, ["api", "info-json"])
+                if not ok:
+                    return f"❌ 获取 API 状态失败：{out}"
                 try:
-                    res = subprocess.run(
-                        ["systemctl", "reload-or-restart", "zt-moon-api.service"],
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                    )
-                    return res.returncode == 0, (res.stderr or res.stdout or "").strip()
-                except Exception as e:
-                    return False, str(e)
-
-            reload_ok, reload_err = await asyncio.to_thread(_reload_api)
-            log(f"管理员 {userid} 通过机器人轮换了 HTTP API 密钥 (reload_ok={reload_ok})")
-            reload_line = "已热重载 `zt-moon-api.service`" if reload_ok else f"热重载失败：{reload_err}"
-            return (
-                f"**🔑 已轮换 128 位 HTTP API 密钥**\n"
-                f"> 状态：{reload_line}\n"
-                f"```\n{out[:1000]}\n```\n"
-                f"> ⚠️ 请妥善保存后及时删除本条聊天消息，避免密钥长期留在聊天记录中。"
-            )
+                    info = json.loads(out)
+                except json.JSONDecodeError:
+                    return f"❌ 状态解析失败：{out[:200]}"
+                card = build_api_panel_card(info)
+                res = await self.send_proactive(
+                    {"msgtype": "template_card", "template_card": card},
+                    chatid=userid,
+                    chat_type=1,
+                )
+                if res.get("errcode") == 0:
+                    return None
+                log(f"发送 API 控制卡片失败，降级为文本: {res}")
+                _, st_out = await asyncio.to_thread(run_guard, ["api", "status"])
+                return f"```\n{st_out[:3800]}\n```"
+            return f"未知 `/api` 子命令：`{sub}`\n发送 `/api help` 查看 API 管理菜单。"
 
         if cmd == "test":
             sub = args[0].lower() if args else ""
@@ -280,6 +350,31 @@ class WeComAIBotDaemon:
         event_key = (ev.get("event_key") or "").strip()
         task_id = (ev.get("task_id") or "").strip()
         if not event_key or event_key == "done":
+            return
+
+        if event_key in ("api_on", "api_off", "api_reload"):
+            sub = event_key.split("_", 1)[1]
+            ok, out = await asyncio.to_thread(run_guard, ["api", sub])
+            _, info_raw = await asyncio.to_thread(run_guard, ["api", "info-json"])
+            try:
+                info = json.loads(info_raw)
+            except Exception:
+                info = {"service_active": sub == "on", "base_url": "-"}
+            label = {"on": "启用", "off": "停用", "reload": "重载证书"}[sub]
+            notice = f"{'✅' if ok else '❌'} {userid} 已{label} ({fmt_ts(now_ts())})"
+            log(f"API 卡片按钮操作: userid={userid} action={event_key} ok={ok}")
+            if req_id and task_id:
+                await self.send_frame(
+                    {
+                        "cmd": "aibot_respond_update_msg",
+                        "headers": {"req_id": req_id},
+                        "body": {
+                            "response_type": "update_template_card",
+                            "template_card": build_api_panel_card(info, notice=notice, task_id=task_id),
+                        },
+                    },
+                    wait_reply=False,
+                )
             return
 
         is_demo = event_key.startswith("demo_")
